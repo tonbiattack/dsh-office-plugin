@@ -16,12 +16,28 @@ DSH Ox-Horse Office is a Web UI plugin for [DeepSeek Harness (dsh)](https://gith
 | Role | Who | Where | Looks |
 |---|---|---|---|
 | **The Boss** | You, the user | Private corner office (bottom-right) | Dark-brown suit coat, gold trim, glasses, golden crown |
-| **The Supervisor** | The current session (the agent you are talking to) | Supervisor desk above the open office floor | Golden coat + orange foreman helmet |
-| **Workers** | All other sessions (subagents included) | 4×4 desk grid | Randomly ox or horse; coat and accessories are stable per session id |
+| **Department manager** | A root session (no parent) in a workspace | Department desk row inside the open office | Golden coat + orange foreman helmet |
+| **Workers** | Child / grandchild subagent sessions | Desk grid inside their department | Randomly ox or horse; coat and accessories are stable per session id |
 
-The office holds up to 16 workers (supervisor included); overflowing running sessions show up as "queued" and take a seat as earlier ones finish.
+Sessions are arranged by **real hierarchy and project**: each workspace (project) becomes a department, root sessions are its managers, and children/grandchildren sit under their real parent (from `parentId`, `subagentCatalog`, and workspace membership). The current session is never treated as a global parent; an unresolvable parent is shown explicitly as "不明" (unknown). There is **no fixed 16-seat cap**: every session gets a dynamically sized desk, and large offices shrink the furniture scale instead of dropping running sessions. The legacy single-office view is still available by clearing the project/status filters.
 
 ## Features
+
+### Project departments and hierarchy
+
+- **Live hierarchy**: project → root → child → grandchild; departments are labeled with the project name and separated on the floor;
+- **Real parent links**: parent/child wires and placement come from actual session data, never guessed from the selected session;
+- **Live add / remove / switch**: new sessions appear at the door and take their seat, removed ones leave, and switching projects or filters re-flows the office;
+- **Overview controls**: project filter, running-only toggle, search by name/project/role, and "全景" reset.
+
+### Instruction and report animation
+
+- **Parent → child instructions**: `send_message` calls and relayed agent messages fly a packet from the parent desk to the child desk;
+- **Child → parent reports**: `subagent-settled` notices and subagent completions fly back to the parent;
+- **Start / complete / error / approval-wait** are distinguished by packet color and label; approval waits fly toward the boss's office;
+- **Real content only**: the body is read from actual tool arguments/messages; when it cannot be obtained it is labeled unknown instead of invented. Text is truncated locally and can be masked in settings;
+- **Click a packet** (or open 📨 记录) to inspect the full event: sender, receiver, kind, time and body, with buttons to jump to either participant;
+- Events are deduplicated by stable keys, so history reloads do not replay duplicates.
 
 ### Live office activity
 
@@ -62,9 +78,31 @@ The boss (you) has a private office: an executive desk, a monitor, a gold-trimme
 - Drag to pan, wheel to zoom (cursor-anchored), double-click to reset to full view;
 - auto-fits when the panel resizes.
 
+### Scalability and low-load mode
+
+- Departments, desks and furniture scale dynamically; no session is dropped from the office;
+- **Low-load mode** (⚙️ settings) caps the ticker at ~15fps; **reduced effects** skips particles, bubbles and wandering; **pause when hidden** stops the ticker while the tab is hidden or the panel is closed;
+- Subscriptions are reference-counted through `sessions.retain` / release so closing the panel or dismissing a worker unsubscribes cleanly.
+
+Measured pure-transform baseline (`pnpm test`, Node, 2026-12-16; hierarchy + seat plan + event extraction per round):
+
+| Sessions | CPU per round | JS heap delta |
+|---|---|---|
+| 50 | ~1.5 ms | +3.6 MB |
+| 200 | ~2.9 ms | +1.9 MB |
+| 1000 | ~18.1 ms | +28.6 MB |
+
+WebGL/GPU frame cost and browser memory are not measurable in headless Node; those numbers should be re-measured in a real browser with 50+ sessions when available. Hidden-tab rendering is stopped by the ticker pause above.
+
+### Zero extra LLM calls
+
+Opening, updating, zooming, inspecting work, and subagent notifications are pure read-only transforms of data DSH already has: the plugin never calls `prompt`/`answer` or starts a session for display. A mock-runtime regression test (`src/client/runtimeAdapter.test.ts`) asserts that display, updates, work monitoring and subagent-catalog notifications cause **zero** prompt/answer calls. Only explicit user actions (sending an order from the boss input, approving/rejecting) reach DSH's normal channel. **Read-only mode** disables sending and approving from the office entirely.
+
+Real-device comparison (optional): there is no built-in per-request counter in DSH, so a manual check would compare the session's LLM request count before and after leaving the office open (for example via request logs or the provider dashboard). That comparison was **not performed** in this release; the automated mock-runtime test is the enforced guarantee.
+
 ## Installation
 
-Prerequisite: the dsh CLI with the web profile (`dsh web`).
+Prerequisite: the dsh CLI with the web profile (`dsh web`). Requires **dsh 0.2.2-rc.5 or newer**; the 0.1.5 client runtime contract is no longer supported.
 
 ```sh
 # From npm (recommended)
@@ -106,9 +144,9 @@ Restart `dsh web`. If the office entry still shows up afterwards, also remove th
 
 1. Start `dsh web` with the plugin installed, then click the office entry at the top-right;
 2. The left session sidebar auto-collapses for a wider view and restores when you close the panel;
-3. Read the room: the dashboard plus lit/dark screens tell you the global state at a glance;
-4. Click a worker for its info card; click a lit screen for the work monitor;
-5. Click the boss to issue an order, or handle approvals right from the pop-up card;
+3. Read the room: the dashboard plus lit/dark screens tell you the global state at a glance; use the top-right controls for project departments, search, and running-only view;
+4. Click a worker for its info card, click a lit screen for the work monitor, click a flying packet or open 📨 记录 to inspect real instructions/reports;
+5. Click the boss to issue an order, or handle approvals right from the pop-up card (disabled in read-only mode);
 6. Double-click the canvas any time to return to the full view.
 
 ## Development

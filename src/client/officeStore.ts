@@ -1,6 +1,7 @@
 import type { EmployeeInfo, EmployeeStatus } from './pixi/employee.ts'
 import { hashString, lookFor } from './pixi/palette.ts'
 import { getCustomName, OWNER_DEFAULT_NAME, OWNER_KEY } from './names.ts'
+import { buildHierarchy, type HierarchyNode, type OfficeHierarchy } from './hierarchy.ts'
 
 export { OWNER_KEY, OWNER_DEFAULT_NAME }
 import type {
@@ -8,45 +9,39 @@ import type {
   PartialAssistant, RunningToolCall,
 } from './runtimeTypes.ts'
 
-/** 办公室牛马总数上限（含总监 1 名）：1 名总监 + 16 名打工牛马 = 17；老板本尊不在此列 */
-export const MAX_EMPLOYEES = 17
+/**
+ * 固定上限は撤廃（旧 MAX_EMPLOYEES=17）。稼働中セッションを切り捨てず、
+ * 部署ごとの動的配置と集約表示（仮想化）で全件を扱う。
+ */
+export const MAX_EMPLOYEES = Number.POSITIVE_INFINITY
 
 function mapStatus(s: OfficeSessionSummary): EmployeeStatus {
   return s.running ? 'working' : 'idle'
 }
 
 /**
- * 办公室名单：老板 = 当前会话；员工 = 其余全部会话（含别的树的子 agent），
- * 按 搬砖 > 摸鱼 优先，最多 MAX_EMPLOYEES 人。
+ * 办公室名单：全部セッションを返す（切り捨てなし）。
+ * 上司（現在の選択）は特別扱いせず、実際の parentId ツリーで判断する。
  */
-export function officeStaff(state: OfficeSessionsState, bossId: string | undefined): OfficeSessionSummary[] {
-  const boss = bossId !== undefined ? state.byId[bossId] : undefined
-  const others: OfficeSessionSummary[] = []
+export function officeStaff(state: OfficeSessionsState, _bossId?: string): OfficeSessionSummary[] {
+  const out: OfficeSessionSummary[] = []
   for (const id of state.ids) {
     const s = state.byId[id]
-    if (s !== undefined && s.id !== bossId) others.push(s)
+    if (s !== undefined) out.push(s)
   }
-  const budget = Math.max(0, MAX_EMPLOYEES - (boss !== undefined ? 1 : 0))
-  const staff = others.length > budget
-    ? [...others].sort((a, b) => priority(b) - priority(a) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).slice(0, budget)
-    : others
-  return boss !== undefined ? [boss, ...staff] : staff
-}
-
-/** 排队中的任务数：超出办公室容量的搬砖会话（等前面员工完成后补位） */
-export function queuedCount(state: OfficeSessionsState, bossId: string | undefined): number {
-  const boss = bossId !== undefined ? state.byId[bossId] : undefined
-  const budget = Math.max(0, MAX_EMPLOYEES - (boss !== undefined ? 1 : 0))
-  let active = 0
-  for (const id of state.ids) {
+  for (const id of Object.keys(state.byId)) {
     const s = state.byId[id]
-    if (s === undefined || s.id === bossId) continue
-    if (s.running) active++
+    if (s !== undefined && !out.some(o => o.id === id)) out.push(s)
   }
-  return Math.max(0, active - budget)
+  return out
 }
 
-/** 老板（当前会话）的实时活动：流式文本 > 思考 > 进行中工具 > 最近汇报 > 打字占位 */
+/** 旧・定員超過数。固定上限撤廃により常に 0（互換のため残置）。 */
+export function queuedCount(_state: OfficeSessionsState, _bossId?: string): number {
+  return 0
+}
+
+/** 老板（現在の会話）のリアルタイム活動：流式テキスト > 思考 > ツール > 最近の報告 */
 function bossDetail(
   partial: PartialAssistant | null,
   calls: readonly RunningToolCall[],
@@ -73,7 +68,7 @@ function latestNodeActivity(nodes: readonly OfficeNode[]): string | undefined {
   for (let i = nodes.length - 1; i >= start; i--) {
     const node = nodes[i]
     if (isToolResult(node)) {
-      const name = node.call?.name
+      const name = node.name ?? node.call?.name
       const head = name !== undefined && name !== '' ? `汇报：${name}` : '汇报完成'
       if (node.isError) return `${head} · 出错了`
       const preview = (node.content ?? []).map(b => b.text ?? '').filter(t => t !== '').join(' ').trim()
@@ -105,8 +100,7 @@ const WORK_SCAN = 60
 /**
  * 把会话快照整理成工位监控窗口的工作流：已落地的思考/发言/工具汇报（按发生顺序）
  * → 当前流式中的思考/发言 → 进行中的工具调用（最新在最后）。
- * 之前只扫 tool-result，导致 assistant 回合落地、partial 清空后思考/输出从窗里消失；
- * subagent 的 started 启动通知压成简短派活记录，避免整屏 UUID。
+ * subagent 启动通知压成简短派活记录（0.2.2 结果是 name、不是 UUID）。
  */
 export function sessionWork(s: OfficeConversationSnapshot): WorkLine[] {
   const lines: WorkLine[] = []
@@ -121,14 +115,19 @@ export function sessionWork(s: OfficeConversationSnapshot): WorkLine[] {
       const text = blocksText(node.blocks)
       if (text !== '') lines.push({ kind: 'saying', text: presentText(text, 400) })
     } else if (isToolResult(node) && !node.isError) {
-      const name = node.call?.name ?? node.callId
+      const name = node.name ?? node.call?.name ?? node.callId
       const preview = (node.content ?? []).map(b => b.text ?? '').filter(t => t !== '').join(' ').trim()
-      if (name === 'subagent') {
-        const m = preview.match(/started subagent\s+([0-9a-f-]+)/i)
-        if (m !== null) {
-          lines.push({ kind: 'tool', text: `派活 → 牛马上岗 ${m[1].slice(0, 8)}` })
-          continue
-        }
+      const started = name === 'subagent' ? /started subagent\s+(.+?)\s*$/i.exec(preview) : null
+      if (started !== null) {
+        lines.push({ kind: 'tool', text: `派活 → ${started[1]}` })
+        continue
+      }
+      if (name === 'send_message') {
+        const args = parseArgs(node.args ?? node.call?.argsRaw)
+        const agent = typeof args?.agent === 'string' ? args.agent : undefined
+        const msg = typeof args?.message === 'string' ? args.message : preview
+        lines.push({ kind: 'report', text: `指示 → ${agent ?? '不明'}: ${truncate(msg, 200)}` })
+        continue
       }
       lines.push({ kind: 'report', text: preview === '' ? name : `${name}: ${truncate(preview, 200)}` })
     }
@@ -142,13 +141,13 @@ export function sessionWork(s: OfficeConversationSnapshot): WorkLine[] {
     const args = call.argsRaw.trim()
     lines.push({ kind: 'tool', text: args === '' ? call.name : `${call.name} ${args}` })
   }
-  // 连续的「派活 → 牛马上岗 …」折叠成一行（批量派 subagent 时整屏都是它）
+  // 连续的「派活 → …」折叠成一行（批量派 subagent 时整屏都是它）
   const collapsed: WorkLine[] = []
   for (const line of lines) {
     const prev = collapsed[collapsed.length - 1]
     if (prev !== undefined && line.kind === 'tool' && prev.kind === 'tool'
-      && line.text.startsWith('派活 → 牛马上岗') && prev.text.startsWith('派活 → 牛马上岗')) {
-      const n = /^派活 → 牛马上岗(?:\s*×(\d+))?$/.exec(prev.text)
+      && line.text.startsWith('派活 → ') && prev.text.startsWith('派活 → ')) {
+      const n = /^派活 → .*?(?:\s*×(\d+))?$/.exec(prev.text)
       const count = n !== null && n[1] !== undefined ? Number(n[1]) + 1 : 2
       prev.text = `派活 → 牛马上岗 ×${count}`
     } else {
@@ -164,11 +163,7 @@ export interface BossFeedEntry {
   text: string
 }
 
-/**
- * 统计某会话直属的、正在运行的子代理数。sessions list 里的 running 标志对后台
- * one-shot 子代理可能滞后，subagent catalog（subagentsByParent）的 activity 更准，
- * 两者按 id 合并去重。
- */
+/** 统计某会话直属的、正在运行的子代理数（sessions list + subagent catalog 去重合并） */
 export function runningChildrenCount(state: OfficeSessionsState, parentId: string | undefined): number {
   if (parentId === undefined) return 0
   const running = new Set<string>()
@@ -185,11 +180,7 @@ export function runningChildrenCount(state: OfficeSessionsState, parentId: strin
   return running.size
 }
 
-/**
- * 老板字幕：流式输出 > 进行中工具 > 监工（有直属子代理在跑）> 轨迹尾部最近汇报/发言。
- * 后台 subagent 启动即返回，轨迹尾部会堆一串 started 汇报；监工位优先于它们，
- * 让等待期显示「N 头牛马搬砖中」而不是重复的工具名。
- */
+/** 老板字幕：流式输出 > 进行中工具 > 监工（有直属子代理在跑）> 轨迹尾部最近汇报/发言 */
 export function bossFeed(
   activity: {
     partial: PartialAssistant | null
@@ -214,12 +205,13 @@ export function bossFeed(
     const node = nodes[i]
     if (isToolResult(node)) {
       const preview = (node.content ?? []).map(b => b.text ?? '').filter(t => t !== '').join(' ').trim()
+      const toolName = node.name ?? node.call?.name ?? ''
       // subagent 启动通知是派活中间态，不是真汇报；catalog 未就绪时也别刷 UUID
-      if (node.call?.name === 'subagent' && /^subagent:\s*started/i.test(preview)) {
+      if (toolName === 'subagent' && /^subagent:\s*started|^started subagent\b/i.test(preview)) {
         return { kind: 'monitor', text: '派活中…' }
       }
       if (preview !== '') return { kind: 'report', text: truncate(preview, 56) }
-      return { kind: 'report', text: `汇报：${node.call?.name ?? node.callId}` }
+      return { kind: 'report', text: `汇报：${toolName !== '' ? toolName : node.callId}` }
     }
     if (isAssistant(node)) {
       const text = blocksText(node.blocks)
@@ -253,6 +245,17 @@ function hasReasoning(blocks: readonly AssistantBlock[] | undefined): boolean {
 
 function truncate(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}…`
+}
+
+function parseArgs(raw: unknown): Record<string, unknown> | undefined {
+  if (raw === null || raw === undefined) return undefined
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>
+  if (typeof raw !== 'string' || raw.trim() === '') return undefined
+  try {
+    const v = JSON.parse(raw) as unknown
+    if (v !== null && typeof v === 'object' && !Array.isArray(v)) return v as Record<string, unknown>
+  } catch { /* ignore */ }
+  return undefined
 }
 
 /**
@@ -298,8 +301,10 @@ function collectTitles(node: unknown, out: string[]): void {
 }
 
 /**
- * 会话列表 -> 员工清单。老板 = 当前会话（实时活动经 partial/calls/nodes 派生），
- * 其余会话都是打工牛马。
+ * 会话列表 -> 员工清单（层级は parentId / subagentCatalog から構築）。
+ * - 現在の選択は上司扱いしない（root は実際に親のないセッション）。
+ * - プロジェクト帰属は hierarchy に従い、不明は「不明」。
+ * - 稼働中セッションは切り捨てない（全件返す）。
  */
 export function toEmployees(
   state: OfficeSessionsState,
@@ -307,26 +312,36 @@ export function toEmployees(
   currentCalls: readonly RunningToolCall[],
   currentPartial: PartialAssistant | null,
   currentNodes: readonly OfficeNode[],
+  extraDetails?: Readonly<Record<string, string>>,
 ): EmployeeInfo[] {
   const currentDetailText = currentSessionId === undefined
     ? undefined
     : bossDetail(currentPartial, currentCalls, currentNodes)
-
+  const hierarchy = buildHierarchy(state)
   return officeStaff(state, currentSessionId).map(s => {
+    const node = hierarchy.nodes[s.id]
     const running = s.running === true
+    const status: EmployeeStatus = mapStatus(s)
+    const detailFromExtra = extraDetails?.[s.id]
+    const detail = running
+      ? (s.id === currentSessionId ? currentDetailText : (detailFromExtra ?? (node?.pending === true ? '等待拍板…' : '搬砖中…')))
+      : undefined
     return {
       id: s.id,
       label: s.displayTitle?.trim() !== '' && s.displayTitle !== undefined ? s.displayTitle : s.id.slice(0, 8),
-      root: s.id === currentSessionId,
-      status: mapStatus(s),
-      detail: running ? (s.id === currentSessionId ? currentDetailText : '搬砖中…') : undefined,
+      root: node?.parentId === undefined,
+      status,
+      detail,
       pending: s.pendingInteraction !== undefined,
+      completed: s.completed === true,
+      parentId: node?.parentId,
+      depth: node?.depth ?? 0,
+      projectId: node?.projectId ?? '__unknown__',
+      projectName: node?.projectName ?? '不明',
+      role: node?.role === 'worker' ? 'worker' : 'manager',
+      name: node?.name,
     }
   })
-}
-
-function priority(s: OfficeSessionSummary): number {
-  return s.running ? 1 : 0
 }
 
 export interface OfficeStats {
@@ -347,7 +362,17 @@ export function statsOf(state: OfficeSessionsState, currentSessionId: string | u
 }
 
 export function statusLabel(s: OfficeSessionSummary): string {
-  return mapStatus(s) === 'working' ? '搬砖中' : '摸鱼中'
+  if (s.pendingInteraction !== undefined) return s.pendingInteraction === 'approval' ? '等待批准' : '等待回复'
+  if (s.running) return '搬砖中'
+  if (s.completed === true) return '已完成'
+  return '摸鱼中'
+}
+
+export function statusColor(s: OfficeSessionSummary): string {
+  if (s.pendingInteraction !== undefined) return '#B56A2A'
+  if (s.running) return '#D9714E'
+  if (s.completed === true) return '#5B9E7D'
+  return '#5B87C4'
 }
 
 const CN_SEQ = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二', '十三', '十四', '十五', '十六', '十七', '十八', '十九', '二十']
@@ -365,7 +390,4 @@ export function speciesOf(id: string): '牛' | '马' {
   return lookFor(id).species === 'ox' ? '牛' : '马'
 }
 
-/** 员工状态颜色（信息卡用，与顶部看板配色一致） */
-export function statusColor(s: OfficeSessionSummary): string {
-  return mapStatus(s) === 'working' ? '#D9714E' : '#5B87C4'
-}
+export type { HierarchyNode, OfficeHierarchy }

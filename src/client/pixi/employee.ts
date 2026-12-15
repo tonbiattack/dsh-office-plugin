@@ -14,6 +14,19 @@ export interface EmployeeInfo {
   detail?: string
   /** 有待用户拍板的交互（审批/提问）：头顶周期冒泡提醒 */
   pending?: boolean
+  /** 本轮已完成（非运行） */
+  completed?: boolean
+  /** 真实の父セッション id（root は undefined） */
+  parentId?: string
+  /** ツリーの深さ（root=0） */
+  depth?: number
+  /** 所属プロジェクト（部署） */
+  projectId?: string
+  projectName?: string
+  /** 管理者（root）か作業員か */
+  role?: 'manager' | 'worker'
+  /** subagentCatalog の一意名（あれば） */
+  name?: string
 }
 
 const WALK_SPEED = 95

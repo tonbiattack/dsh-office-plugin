@@ -3,18 +3,31 @@ import { Employee, type EmployeeInfo, type EmployeeStatus } from './employee.ts'
 import { TextureBank } from './textures.ts'
 import { Particles } from './ambient.ts'
 import {
-  bossDeskRow, childDeskGrid, deskObstacle, staticObstacles, wanderTargets, roomWalls, STAND_POINTS,
+  deskObstacle, staticObstacles, wanderTargets, roomWalls, STAND_POINTS,
   FACILITIES, MEETING_CHAIRS, WALL_BOTTOM, WORLD_H, WORLD_W, bossOfficeStrolls,
   ZONE_LOUNGE, ZONE_MEETING, ZONE_OFFICE, ZONE_PANTRY, ZONE_BOSS_OFFICE,
   type DeskSlot, type ZoneRect,
 } from './officeLayout.ts'
+import { computeSeatPlan, type SeatPlan } from './seatPlan.ts'
 import { WalkGrid, findPath } from './pathfinding.ts'
 import { hashString, mulberry32, ownerLook } from './palette.ts'
 import { ownerName, subscribeNames } from '../names.ts'
 
+/** 画面に流す指示/報告パケット（events.ts の OfficeEvent から OfficeCanvas が変換） */
+export interface SceneEvent {
+  key: string
+  kind: 'instruction' | 'report' | 'start' | 'error' | 'approval-wait'
+  fromId: string
+  toId?: string
+  /** パケットに出す短いラベル（例: 「指示 修正して」「報告 完了」） */
+  label: string
+}
+
 /** 数据源：场景按秒轮询它拿员工清单 */
 export interface EmployeeSource {
   list(): EmployeeInfo[]
+  /** 直近の指示/報告イベント（時系列）。未指定なら演出しない */
+  events?(): readonly SceneEvent[]
 }
 
 export interface OfficeSceneHooks {
@@ -23,6 +36,31 @@ export interface OfficeSceneHooks {
   onSelectScreen?(id: string): void
   /** 点击老板（用户）时触发：弹出迷你输入条给老板发号施令 */
   onOwnerTap?(): void
+  /** 指示/報告パケットをクリックしたとき（実内容のインスペクタを開く） */
+  onEventTap?(eventKey: string): void
+}
+
+export interface SceneQuality {
+  /** 低負荷: フレームレート制限 + 演出抑制 */
+  lowLoad: boolean
+  /** エフェクト削減: パーティクル/散歩/パケットの省略 */
+  reducedEffects: boolean
+  /** 非表示（タブ非アクティブ）時にレンダリングを止める */
+  pauseWhenHidden: boolean
+}
+
+export interface OfficeScene {
+  destroy(): void
+  bossOrders(): void
+  setQuality(q: SceneQuality): void
+  /** 特定セッションへズーム（カメラ移動） */
+  focusSession(id: string): void
+  /** 部署（プロジェクト）の範囲へズーム */
+  focusProject(projectId: string): void
+  /** 全体表示に戻す */
+  resetView(): void
+  /** 内部状態（テスト・デバッグ用） */
+  debugState(): { departments: number; seats: number; events: number }
 }
 
 interface Workstation {
@@ -33,7 +71,10 @@ interface Workstation {
   glow: Sprite
   /** 屏幕透明热区：仅工作中可点，触发 onSelectScreen */
   screenHit: Graphics
+  /** 名牌（员工表示名） */
+  namePlate: Text
   slot: DeskSlot
+  scale: number
   ownerId: string | null
 }
 
@@ -41,6 +82,7 @@ type WalkPurpose = 'desk' | 'wander'
 
 interface Record_ {
   employee: Employee
+  info: EmployeeInfo
   workstation: Workstation
   root: boolean
   status: EmployeeStatus
@@ -69,7 +111,12 @@ const FONT = 'system-ui, "Microsoft YaHei", sans-serif'
 /** 老板摸鱼语录（进入摸鱼时随机一句） */
 const OWNER_SLACK_LINES = ['☕ 摸鱼中，勿扰', '让牛马先跑一会儿', '这咖啡不错', '眯一会儿…', '当老板嘛，重在参与']
 
-export function createOfficeScene(app: Application, source: EmployeeSource, hooks: OfficeSceneHooks = {}): { destroy(): void; bossOrders(): void } {
+export function createOfficeScene(
+  app: Application,
+  source: EmployeeSource,
+  hooks: OfficeSceneHooks = {},
+  initialQuality?: Partial<SceneQuality>,
+): OfficeScene {
   const bank = new TextureBank(app.renderer)
   const world = new Container()
   world.sortableChildren = true
@@ -78,6 +125,17 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
   const particles = new Particles(world, app.renderer)
 
   buildRoom(world, bank)
+
+  // 部署エリア（部署ごとの床色 + ラベル）と親子リンク
+  const deptLayer = new Container()
+  deptLayer.zIndex = -40
+  world.addChild(deptLayer)
+  const linkLayer = new Container()
+  linkLayer.zIndex = -30
+  world.addChild(linkLayer)
+  const packetLayer = new Container()
+  packetLayer.zIndex = 4000
+  world.addChild(packetLayer)
 
   const stations = new Map<string, Workstation>()
   const records = new Map<string, Record_>()
@@ -88,6 +146,14 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
   let lastW = 0
   let lastH = 0
   let grid = new WalkGrid(WORLD_W, WORLD_H, staticObstacles())
+  let lastPlanSig = ''
+  let lastPlan: SeatPlan | undefined
+
+  const quality: SceneQuality = {
+    lowLoad: initialQuality?.lowLoad === true,
+    reducedEffects: initialQuality?.reducedEffects === true,
+    pauseWhenHidden: initialQuality?.pauseWhenHidden !== false,
+  }
 
   // ---- 摄像机：自适应 fit + 交互（拖拽平移 / 滚轮缩放 / 双击复位） ----
   const MAX_SCALE = 3.5
@@ -210,6 +276,16 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
     desk.zIndex = 1
     c.addChild(desk)
 
+    const namePlate = new Text({
+      text: '',
+      style: { fill: '#5A4A32', fontSize: 11, fontFamily: FONT, fontWeight: '600', align: 'center' },
+    })
+    namePlate.anchor.set(0.5, 1)
+    namePlate.position.set(0, -6)
+    namePlate.zIndex = 5
+    namePlate.visible = false
+    c.addChild(namePlate)
+
     const monitor = new Sprite(monOff)
     monitor.anchor.set(0.5, 1)
     monitor.position.set(0, 26)
@@ -243,7 +319,25 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
     screenHit.cursor = 'pointer'
     world.addChild(screenHit)
 
-    return { container: c, chair, monitor, glow, screenHit, slot, ownerId: null }
+    return { container: c, chair, monitor, glow, screenHit, namePlate, slot, scale: 1, ownerId: null }
+  }
+
+  /** 工位整体缩放：桌面/显示器/热区/椅子/名牌随数量自适应 */
+  const applyWorkstationScale = (ws: Workstation, slot: DeskSlot, scale: number): void => {
+    const s = Math.max(0.32, Math.min(1, scale))
+    ws.slot = slot
+    ws.scale = s
+    ws.container.position.set(slot.x, slot.y)
+    ws.container.zIndex = slot.y
+    ws.container.scale.set(s)
+    ws.chair.position.set(slot.x, slot.y + 64 * s)
+    ws.chair.scale.set(s)
+    ws.chair.zIndex = slot.y + 2
+    ws.screenHit.position.set(slot.x, slot.y - 42 * s)
+    ws.screenHit.scale.set(s)
+    ws.screenHit.zIndex = slot.y + 6
+    ws.namePlate.position.set(0, -6)
+    ws.namePlate.scale.set(1 / Math.max(0.6, s))
   }
 
   // ---- 老板办公室（右下角）：老板（用户）本人，不对应任何会话，永不离座 ----
@@ -318,34 +412,35 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
   }
 
   /**
-   * 工位布局：16 个员工工位（4×4）+ 老板位常驻渲染（空位也摆桌椅），
-   * 员工按顺序入座。人数变化只影响谁坐哪，桌子不动。
+   * 工位布局（動的）：部署（プロジェクト）ごとのエリアと机を人数に応じて生成する。
+   * 固定 16 席の上限を撤廃し、部署ごとに枠を分け・人数に応じて机を縮小する。
+   * 親子関係は部署内に配置され、部署が未指定（不明）のセッションも 1 部署として扱う。
    */
   const placeWorkstations = (): void => {
     const ordered = [...records.values()]
-    const roots = ordered.filter(r => r.root)
+    const infos = ordered.map(r => r.info)
+    const plan = computeSeatPlan(infos)
+    lastPlan = plan
 
-    const want = new Map<string, DeskSlot>()
-    bossDeskRow(roots.length).forEach((slot, i) => want.set(`boss-${i}`, slot))
-    childDeskGrid().forEach((slot, i) => want.set(`child-${i}`, slot))
-    if (ordered.length > want.size) {
-      console.warn(`[dsh-office] 员工 ${ordered.length} 超过工位 ${want.size}，出现分配不足`)
+    // 部署エリアと親子リンクの描画を更新
+    drawDepartments(plan)
+    drawLinks(plan)
+
+    const want = new Map<string, { slot: DeskSlot; scale: number; key: string }>()
+    for (const rec of ordered) {
+      const key = plan.slotKeys[rec.employee.id]
+      const slot = plan.slots[rec.employee.id]
+      if (key === undefined || slot === undefined) continue
+      want.set(key, { slot, scale: plan.employeeScale[rec.employee.id] ?? plan.scale, key })
     }
 
-    for (const [key, slot] of want) {
+    for (const [key, w] of want) {
       let ws = stations.get(key)
       if (ws === undefined) {
-        ws = makeWorkstation(slot)
+        ws = makeWorkstation(w.slot)
         stations.set(key, ws)
-      } else {
-        ws.container.position.set(slot.x, slot.y)
-        ws.container.zIndex = slot.y
-        ws.chair.position.set(slot.x, slot.y + 64)
-        ws.chair.zIndex = slot.y + 2
-        ws.screenHit.position.set(slot.x, slot.y - 42)
-        ws.screenHit.zIndex = slot.y + 6
       }
-      ws.slot = slot
+      applyWorkstationScale(ws, w.slot, w.scale)
     }
     for (const key of [...stations.keys()]) {
       if (!want.has(key)) {
@@ -353,6 +448,7 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
         ws?.container.destroy({ children: true })
         ws?.chair.destroy()
         ws?.screenHit.destroy()
+        ws?.namePlate.destroy()
         stations.delete(key)
       }
     }
@@ -360,6 +456,8 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
     const assign = (rec: Record_, ws: Workstation): void => {
       if (ws.ownerId !== rec.employee.id) {
         ws.ownerId = rec.employee.id
+        ws.namePlate.text = rec.info.label
+        ws.namePlate.visible = ws.scale >= 0.55
         ws.screenHit.onpointertap = (e): void => {
           e.stopPropagation()
           hooks.onSelectScreen?.(rec.employee.id)
@@ -368,44 +466,56 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
       rec.workstation = ws
       rec.employee.sitAt(ws.slot, false)
       if (rec.employee.atDesk && !rec.employee.isWalking()) {
-        rec.employee.container.position.set(ws.slot.x, ws.slot.y + 56)
+        rec.employee.container.position.set(ws.slot.x, ws.slot.y + 56 * ws.scale)
       }
+      rec.employee.container.scale.set(Math.max(0.55, ws.scale))
     }
-    // 全新分配：重置所有工位占用
     for (const ws of stations.values()) ws.ownerId = null
-
-    // 总监固定总监位（按 root 会话数量）
-    roots.forEach((rec, i) => { const ws = stations.get(`boss-${i}`); if (ws !== undefined) assign(rec, ws) })
-
-    // 员工：按 id 哈希确定性随机分配空闲工位（未占用校验，不重复；同一员工每次工位稳定）
-    const freePool = [...stations.values()].filter(ws => ws.slot.boss === false)
     for (const rec of ordered) {
-      if (rec.root) continue
-      if (freePool.length === 0) break
-      const start = hashString(rec.employee.id) % freePool.length
-      let found = -1
-      for (let k = 0; k < freePool.length; k++) {
-        const idx = (start + k) % freePool.length
-        if (freePool[idx].ownerId === null) { found = idx; break }
-      }
-      if (found === -1) break
-      const ws = freePool[found]
-      assign(rec, ws)
-      ws.ownerId = rec.employee.id
-    }
-
-    // 兜底：工位不足时复用 child 工位，保证每个员工都有工作站（防极端情况崩溃）
-    const childKeys = [...stations.keys()].filter(k => k.startsWith('child-')).sort()
-    for (let i = 0; i < ordered.length; i++) {
-      const rec = ordered[i]
-      if (rec.root || rec.workstation !== undefined) continue
-      const ws = stations.get(childKeys[i % childKeys.length])
+      const key = plan.slotKeys[rec.employee.id]
+      const ws = key === undefined ? undefined : stations.get(key)
       if (ws !== undefined) assign(rec, ws)
     }
 
     // 工位与房间墙体变化后重建可行走网格（空工位同样是障碍）
-    const deskRects = [...stations.values()].map(ws => deskObstacle(ws.slot))
+    const deskRects = [...stations.values()].map(ws => deskObstacle(ws.slot, ws.scale))
     grid = new WalkGrid(WORLD_W, WORLD_H, [...staticObstacles(), ...roomWalls(), ...deskRects])
+  }
+
+  /** 部署エリアの床色とラベルを描画し直す */
+  const drawDepartments = (plan: SeatPlan): void => {
+    deptLayer.removeChildren().forEach(c => c.destroy({ children: true }))
+    const palette = ['#E9DCC4', '#E4E0D2', '#E7D9CF', '#DFE2D6', '#E6DFC8', '#E2D5C2']
+    plan.departments.forEach((d, i) => {
+      const g = new Graphics()
+      const r = d.rect
+      g.roundRect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, 16)
+        .fill({ color: palette[i % palette.length], alpha: 0.55 })
+        .stroke({ width: 1.5, color: '#CDBE9E', alpha: 0.8 })
+      deptLayer.addChild(g)
+      const t = new Text({
+        text: `${d.projectName}  ${d.managerIds.length + d.workerIds.length}头`,
+        style: { fill: '#8A7A5E', fontSize: 12, fontFamily: FONT, fontWeight: '700' },
+      })
+      t.anchor.set(0, 0)
+      t.position.set(r.x0 + 8, r.y0 + 4)
+      deptLayer.addChild(t)
+    })
+  }
+
+  /** 親子リンク（木の辺）を部署内に描く */
+  const drawLinks = (plan: SeatPlan): void => {
+    linkLayer.removeChildren().forEach(c => c.destroy({ children: true }))
+    if (plan.edges.length === 0) return
+    const g = new Graphics()
+    for (const edge of plan.edges) {
+      const a = plan.slots[edge.from]
+      const b = plan.slots[edge.to]
+      if (a === undefined || b === undefined) continue
+      g.moveTo(a.x, a.y - 6).lineTo(b.x, b.y - 6)
+    }
+    g.stroke({ width: 1.5, color: '#B8A57E', alpha: 0.7 })
+    linkLayer.addChild(g)
   }
 
   /** 老板发话：总监冒泡喊话，并把所有在外闲逛的员工叫回工位 */
@@ -424,6 +534,7 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
   const sync = (): void => {
     const infos = source.list()
     const seen = new Set<string>()
+    let layoutDirty = false
     for (const info of infos) {
       seen.add(info.id)
       let rec = records.get(info.id)
@@ -437,6 +548,7 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
         world.addChild(employee.container)
         rec = {
           employee,
+          info,
           workstation: undefined as unknown as Workstation,
           root: info.root,
           status: info.status,
@@ -454,10 +566,15 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
           pendingAt: elapsed + 1.5 + (hashString(info.id) % 1000) / 1000 * 2,
         }
         records.set(info.id, rec)
-        placeWorkstations()
+        layoutDirty = true
         employee.pose('stand')
       }
       const prevStatus = rec.status
+      const prevInfo = rec.info
+      rec.info = info
+      if (rec.workstation !== undefined && prevInfo.label !== info.label) {
+        rec.workstation.namePlate.text = info.label
+      }
       if (rec.status !== info.status) {
         rec.status = info.status
         rec.statusSince = elapsed
@@ -467,7 +584,7 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
       if (rec.root !== info.root) {
         rec.root = info.root
         rec.employee.relook(bank, info.root)
-        placeWorkstations()
+        layoutDirty = true
       }
       // 总监接到真老板（用户）的新指令：喊话并把所有在外的员工叫回工位
       if (info.root && info.status === 'working' && prevStatus !== 'working') {
@@ -481,9 +598,11 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
       if (!seen.has(id) && !rec.employee.container.destroyed) {
         rec.employee.destroy()
         records.delete(id)
-        placeWorkstations()
+        layoutDirty = true
       }
     }
+    // 布局/寻路网格只在员工集合或 root 变化时重建一次，避免批量新增时 O(n²) 重排
+    if (layoutDirty) placeWorkstations()
   }
 
   const poseFor = (rec: Record_): string => {
@@ -499,7 +618,7 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
     if (rec.walkPurpose === 'desk') {
       emp.atDesk = true
       if (rec.workstation !== undefined) {
-        emp.container.position.set(rec.workstation.slot.x, rec.workstation.slot.y + 56)
+        emp.container.position.set(rec.workstation.slot.x, rec.workstation.slot.y + 56 * rec.workstation.scale)
       }
       return
     }
@@ -522,13 +641,155 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
     }
   }
 
+  // ---- 指示/報告パケット（部署内の親子間を流れる演出。クリックで実内容を開く） ----
+  interface Packet {
+    key: string
+    node: Container
+    label: Text
+    fromX: number
+    fromY: number
+    toX: number
+    toY: number
+    startAt: number
+    duration: number
+    done: boolean
+  }
+  const packets = new Map<string, Packet>()
+  const seenPackets = new Set<string>()
+  const PACKET_COLORS: Record<SceneEvent['kind'], number> = {
+    instruction: 0x4a7aa8,
+    report: 0x5b9e7d,
+    start: 0x8a7a9e,
+    error: 0xc0492f,
+    'approval-wait': 0xb56a2a,
+  }
+
+  const positionOf = (id: string): { x: number; y: number } | undefined => {
+    const rec = records.get(id)
+    if (rec !== undefined) return { x: rec.employee.container.x, y: rec.employee.container.y - 46 }
+    if (id === 'the-owner') return { x: bossOffice.desk.x, y: bossOffice.desk.y - 30 }
+    return undefined
+  }
+
+  const spawnPacket = (e: SceneEvent): void => {
+    if (seenPackets.has(e.key)) return
+    seenPackets.add(e.key)
+    if (seenPackets.size > 400) {
+      const first = seenPackets.values().next().value
+      if (first !== undefined) seenPackets.delete(first)
+    }
+    const from = positionOf(e.fromId)
+    const to = e.toId !== undefined ? positionOf(e.toId) : undefined
+    if (from === undefined && to === undefined) return
+    const start = from ?? to
+    const end = to ?? from
+    if (start === undefined || end === undefined) return
+
+    const node = new Container()
+    node.position.set(start.x, start.y)
+    node.zIndex = 5000
+    node.eventMode = 'static'
+    node.cursor = 'pointer'
+    node.onpointertap = (ev): void => {
+      ev.stopPropagation()
+      hooks.onEventTap?.(e.key)
+    }
+
+    const color = PACKET_COLORS[e.kind]
+    const dot = new Graphics()
+    dot.circle(0, 0, 9).fill({ color, alpha: 0.92 })
+    dot.circle(0, 0, 9).stroke({ width: 2, color: 0xffffff, alpha: 0.85 })
+    node.addChild(dot)
+
+    const label = new Text({
+      text: e.label.length > 26 ? `${e.label.slice(0, 26)}…` : e.label,
+      style: { fill: '#FFFFFF', fontSize: 11, fontFamily: FONT, fontWeight: '700' },
+    })
+    label.anchor.set(0.5, 1)
+    label.position.set(0, -10)
+    node.addChild(label)
+
+    const bg = new Graphics()
+    const w = Math.min(230, label.width + 16)
+    bg.roundRect(-w / 2, -label.height - 16, w, label.height + 10, 7).fill({ color, alpha: 0.9 })
+    bg.zIndex = -1
+    node.addChildAt(bg, 0)
+    label.position.set(0, -6)
+
+    packetLayer.addChild(node)
+    packets.set(e.key, {
+      key: e.key,
+      node,
+      label,
+      fromX: start.x,
+      fromY: start.y,
+      toX: end.x,
+      toY: end.y,
+      startAt: elapsed,
+      duration: 2.4,
+      done: false,
+    })
+  }
+
+  const syncEvents = (): void => {
+    const events = source.events?.()
+    if (events === undefined) return
+    for (const e of events) {
+      if (seenPackets.has(e.key)) continue
+      spawnPacket(e)
+    }
+  }
+
+  const updatePackets = (dt: number): void => {
+    void dt
+    for (const [key, p] of packets) {
+      const k = (elapsed - p.startAt) / p.duration
+      if (k >= 1) {
+        p.node.destroy({ children: true })
+        packets.delete(key)
+        continue
+      }
+      const t = Math.max(0, Math.min(1, k))
+      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2
+      const x = p.fromX + (p.toX - p.fromX) * ease
+      const y = p.fromY + (p.toY - p.fromY) * ease - Math.sin(t * Math.PI) * 26
+      p.node.position.set(x, y)
+      p.node.alpha = t > 0.85 ? (1 - t) / 0.15 : 1
+    }
+  }
+
+  let hidden = false
+  const applyQuality = (): void => {
+    // 低負荷: Pixi のティッカー周波数そのものを 15fps に絞る（描画・更新とも抑制）
+    app.ticker.maxFPS = quality.lowLoad ? 15 : 0
+    const shouldPause = quality.pauseWhenHidden && hidden
+    if (shouldPause) {
+      if (app.ticker.started) app.ticker.stop()
+    } else if (!app.ticker.started) {
+      app.ticker.start()
+    }
+  }
+  const applyVisibility = (): void => {
+    applyQuality()
+  }
+  const onVisibility = (): void => {
+    hidden = document.visibilityState === 'hidden'
+    applyVisibility()
+  }
+  document.addEventListener('visibilitychange', onVisibility)
+  onVisibility()
+
   const tick = (): void => {
+    if (quality.pauseWhenHidden && hidden) return
     try {
       fitCamera()
       const dt = Math.min(app.ticker.deltaMS / 1000, 0.1)
       elapsed += dt
-      particles.update(dt)
-      if (sceneRand() < dt * 1.2) particles.steam(FACILITIES.coffee.x + 14, FACILITIES.coffee.y - 44)
+      if (!quality.reducedEffects) {
+        particles.update(dt)
+        if (sceneRand() < dt * 1.2) particles.steam(FACILITIES.coffee.x + 14, FACILITIES.coffee.y - 44)
+      }
+      updatePackets(dt)
 
       // 老板节律：办公为主，间歇趴桌摸鱼或起身在办公室内溜达（不出房门）
       const ownerEvent = owner.update(dt)
@@ -585,6 +846,7 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
       if (detailTimer <= 0) {
         detailTimer = DETAIL_INTERVAL
         refreshDetail()
+        syncEvents()
       }
 
       for (const rec of records.values()) {
@@ -594,7 +856,7 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
         if (event === 'arrived') onArrived(rec)
 
         // 摸鱼游走决策：空闲坐久了起来溜达
-        if (rec.status === 'idle' && !emp.isWalking() && emp.atDesk
+        if (!quality.reducedEffects && rec.status === 'idle' && !emp.isWalking() && emp.atDesk
           && elapsed - rec.statusSince > IDLE_WANDER_DELAY && elapsed - rec.lastWander > 8 && sceneRand() < dt * 0.25) {
           rec.lastWander = elapsed
           const targets = wanderTargets()
@@ -617,7 +879,7 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
         emp.pose(poseFor(rec))
 
         // 睡觉员工头顶飘 Zzz
-        if (!emp.isWalking() && emp.atDesk && rec.status === 'idle'
+        if (!quality.reducedEffects && !emp.isWalking() && emp.atDesk && rec.status === 'idle'
           && elapsed - rec.statusSince > IDLE_SLEEP_AFTER && elapsed - rec.zzzAt > 1.6) {
           rec.zzzAt = elapsed
           particles.zzz(emp.container.x + 12, emp.container.y - 40)
@@ -654,11 +916,26 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
   sync()
   autoFit()
   app.ticker.add(tick)
+  applyQuality()
 
   // 自定义人名改动：刷新老板办公桌名牌（员工无世界名牌，信息卡侧经 React 重渲染读取）
   const unsubscribeNames = subscribeNames(() => {
     ownerPlate.text = ownerName()
   })
+
+  const focusOnRect = (rect: ZoneRect): void => {
+    const pad = 60
+    const w = Math.max(160, rect.x1 - rect.x0 + pad * 2)
+    const h = Math.max(120, rect.y1 - rect.y0 + pad * 2)
+    const next = Math.max(containScale(), Math.min(MAX_SCALE, Math.min(app.screen.width / w, app.screen.height / h) * 0.92))
+    const cx = (rect.x0 + rect.x1) / 2
+    const cy = (rect.y0 + rect.y1) / 2
+    camera.scale = next
+    camera.x = app.screen.width / 2 - cx * next
+    camera.y = app.screen.height / 2 - cy * next
+    clampCamera()
+    applyCamera()
+  }
 
   return {
     /** 老板刚发完指令：立刻触发总监喊话（不等会话状态沿） */
@@ -666,8 +943,35 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
       owner.say('这个需求很简单，马上安排', 2.5)
       bossAnnounce()
     },
+    setQuality(q: SceneQuality) {
+      quality.lowLoad = q.lowLoad
+      quality.reducedEffects = q.reducedEffects
+      quality.pauseWhenHidden = q.pauseWhenHidden
+      applyQuality()
+      if (q.reducedEffects) {
+        for (const p of packets.values()) p.node.destroy({ children: true })
+        packets.clear()
+      }
+    },
+    focusSession(id: string) {
+      const rec = records.get(id)
+      if (rec?.workstation === undefined) return
+      const slot = rec.workstation.slot
+      focusOnRect({ x0: slot.x - 130, y0: slot.y - 90, x1: slot.x + 130, y1: slot.y + 110 })
+    },
+    focusProject(projectId: string) {
+      const dept = lastPlan?.departments.find(d => d.projectId === projectId)
+      if (dept !== undefined) focusOnRect(dept.rect)
+    },
+    resetView() {
+      autoFit()
+    },
+    debugState() {
+      return { departments: lastPlan?.departments.length ?? 0, seats: stations.size, events: packets.size }
+    },
     destroy() {
       unsubscribeNames()
+      document.removeEventListener('visibilitychange', onVisibility)
       app.ticker.remove(tick)
       app.canvas.removeEventListener('pointerdown', onPointerDown)
       app.canvas.removeEventListener('pointermove', onPointerMove)
@@ -676,6 +980,8 @@ export function createOfficeScene(app: Application, source: EmployeeSource, hook
       app.canvas.removeEventListener('wheel', onWheel)
       app.canvas.removeEventListener('dblclick', onDoubleClick)
       app.canvas.style.cursor = ''
+      for (const p of packets.values()) p.node.destroy({ children: true })
+      packets.clear()
       world.destroy({ children: true })
       bank.destroy()
       particles.destroy()
