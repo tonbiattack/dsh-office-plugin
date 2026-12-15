@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { OfficeLauncher } from './OfficeLauncher.tsx'
 import { adaptRuntime } from './runtimeAdapter.ts'
-import type { SessionsServiceFace, UiConversationFace, UiSessionFace } from './runtimeTypes.ts'
+import type { SessionsServiceFace, UiConversationFace, UiSessionFace, UiWorkspaceFace, WorkspacesFace } from './runtimeTypes.ts'
 
 /** 浏览器侧 slots 服务的最小类型面（运行时由 @deepseek-ai/dsh-client-ui-slots 提供）。 */
 interface SlotRegisterOptions {
@@ -20,16 +20,20 @@ interface ClientContext {
   slots: SlotsService
   /** ui-layout 提供，用于收起/恢复左侧会话栏 */
   layout?: { toggleSidebar(): void }
-  /** 会话服务：0.1.5 起只含列表与生命周期，会话内容/待办见下两个服务 */
+  /** 会话服务：0.2.2 起只含列表与生命周期，会话内容/待办/导航见其它服务 */
   sessions?: SessionsServiceFace
-  /** 0.1.5 新增：会话内容快照（binding(id).target('chat').legacy） */
+  /** 会话内容快照（binding(id).target('chat').legacy） */
   uiConversation?: UiConversationFace
-  /** 0.1.5 新增：待审批/提问（pendingInteractions） */
+  /** 运行状态与待审批/提问（sessionStatus） */
   uiSession?: UiSessionFace
+  /** 切换到指定会话（0.2.2 起 ISessions 不再提供 open） */
+  uiWorkspace?: UiWorkspaceFace
+  /** 项目（Workspace）列表与归属会话 */
+  workspaces?: WorkspacesFace
 }
 
-/** 需要的浏览器服务：slots 注册入口；layout 收起/恢复左侧栏；后三个经 runtimeAdapter 拼回 0.1.2 的会话数据形状。 */
-export const inject = ['slots', 'layout', 'sessions', 'uiConversation', 'uiSession']
+/** 需要的浏览器服务：slots 注册入口；layout 收起/恢复左侧栏；其余经 runtimeAdapter 拼回 Office 会话形状。 */
+export const inject = ['slots', 'layout', 'sessions', 'uiConversation', 'uiSession', 'uiWorkspace', 'workspaces']
 
 /**
  * 客户端插件主体：在窗口右上角（shell.overlay 全局层）注册「实景办公室」入口，
@@ -41,7 +45,13 @@ export function apply(ctx: ClientContext): void {
     layout: ctx.layout,
     sessions: ctx.sessions === undefined
       ? undefined
-      : adaptRuntime({ sessions: ctx.sessions, uiConversation: ctx.uiConversation, uiSession: ctx.uiSession }),
+      : adaptRuntime({
+          sessions: ctx.sessions,
+          uiConversation: ctx.uiConversation,
+          uiSession: ctx.uiSession,
+          uiWorkspace: ctx.uiWorkspace,
+          workspaces: ctx.workspaces,
+        }),
   }
   ctx.slots.inject('shell.overlay', () => {
     ctx.slots.register({

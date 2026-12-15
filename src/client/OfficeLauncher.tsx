@@ -14,7 +14,7 @@ export interface OfficeLauncherProps {
   ctx: { layout?: LayoutFace; sessions?: SessionsFace }
 }
 
-const EMPTY_LIST_STATE: OfficeSessionsState = { ids: [], byId: {}, current: undefined, subagentsByParent: {} }
+const EMPTY_LIST_STATE: OfficeSessionsState = { ids: [], byId: {}, current: undefined, subagentsByParent: {}, projects: [], projectsPhase: 'ready', phase: 'ready' }
 const EMPTY_CONVERSATION: OfficeConversationSnapshot = { sessionId: '', running: false, blank: true, openState: 'cold', nodes: [], runningCalls: [], partial: null }
 const NOOP = (): void => {}
 

@@ -200,10 +200,11 @@ export function staticObstacles(): ObstacleRect[] {
   ]
 }
 
-export function deskObstacle(slot: DeskSlot): ObstacleRect {
+export function deskObstacle(slot: DeskSlot, scale = 1): ObstacleRect {
+  const s = Math.max(0.3, scale)
   return slot.boss
-    ? { x0: slot.x - 92, y0: slot.y - 30, x1: slot.x + 92, y1: slot.y + 40 }
-    : { x0: slot.x - 66, y0: slot.y - 26, x1: slot.x + 66, y1: slot.y + 36 }
+    ? { x0: slot.x - 92 * s, y0: slot.y - 30 * s, x1: slot.x + 92 * s, y1: slot.y + 40 * s }
+    : { x0: slot.x - 66 * s, y0: slot.y - 26 * s, x1: slot.x + 66 * s, y1: slot.y + 36 * s }
 }
 
 /** 闲逛目的地（均位于可行走区域，带闲聊台词） */

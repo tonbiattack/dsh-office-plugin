@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Application } from 'pixi.js'
-import { createOfficeScene } from './pixi/officeScene.ts'
+import { createOfficeScene, type OfficeScene, type SceneEvent } from './pixi/officeScene.ts'
 import {
   bossFeed, employeeName, officeStaff, queuedCount, runningChildrenCount, sessionActivity, sessionWork,
   speciesOf, statusColor, statusLabel, statsOf, toEmployees, type BossFeedEntry, type WorkLine,
 } from './officeStore.ts'
 import { namesVersion, ownerName, setCustomName, subscribeNames, OWNER_KEY } from './names.ts'
+import { buildHierarchy, catalogNameMap, roleLabel, type OfficeHierarchy } from './hierarchy.ts'
+import { approvalWaitEvent, dedupeEvents, eventKindLabel, extractSessionEvents, formatEventBody, type OfficeEvent } from './events.ts'
+import {
+  checkOwnerOrder, getOfficeSettings, settingsVersion, subscribeSettings, setOfficeSettings, type OfficeSettings,
+} from './settings.ts'
 import type {
   OfficeConversationSnapshot, OfficeNode, OfficeSessionsState, PartialAssistant,
-  PendingInteractionStatus, PendingWaitFace, RunningToolCall, SnapshotSelectorHook,
+  PendingWaitFace, RunningToolCall, SnapshotSelectorHook,
 } from './runtimeTypes.ts'
 
 /** ctx.sessions 的最小面（用于订阅会话列表与任意会话的实时快照） */
@@ -18,17 +23,13 @@ export interface SessionsFace {
   sessionOf(scoped: unknown): SessionFace | undefined
   /** 把主对话切到该会话（原生面板回答提问/计划评审用） */
   open(id: string): void
+  /** 持有会话引用（sessions.retain）：订阅历史/实时内容前必须持有，返回释放函数 */
+  watch(id: string): () => void
 }
 
 export interface SessionFace {
   subscribe(cb: () => void): () => void
   getSnapshot(): OfficeConversationSnapshot
-  /**
-   * 后台打开该会话的历史窗口：拉取尾页历史并开始接收实时帧。
-   * 不改变当前会话（不切主视图）；幂等——已打开立即返回，加载中复用同一
-   * promise，失败后下次调用自动重试。运行时具体 Session 类公开此方法。
-   */
-  open(): Promise<void>
   /**
    * 发送用户消息（与对话输入框同通道，mode 'queue' 排队不打断）。
    * 失败不 reject：返回 { ok: false, error }，并镜像进快照的 promptError。
@@ -61,9 +62,11 @@ function useSelectedSnapshot(
 ): OfficeConversationSnapshot | undefined {
   const subscribe = useCallback((cb: () => void) => {
     if (id === undefined || sessions === undefined) return () => {}
+    const release = sessions.watch(id)
     const scoped = sessions.scope(id)
     const face = scoped === undefined ? undefined : sessions.sessionOf(scoped)
-    return face === undefined ? () => {} : face.subscribe(cb)
+    const unsub = face === undefined ? () => {} : face.subscribe(cb)
+    return () => { try { unsub() } catch { /* ignore */ } release() }
   }, [id, sessions])
   const getSnapshot = useCallback(() => {
     if (id === undefined || sessions === undefined) return undefined
@@ -77,6 +80,8 @@ function useSelectedSnapshot(
 export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
   // 订阅自定义名版本：改名后让信息卡/监控窗/老板名牌重渲染
   useSyncExternalStore(subscribeNames, namesVersion)
+  useSyncExternalStore(subscribeSettings, settingsVersion)
+  const settings = getOfficeSettings()
   const hostRef = useRef<HTMLDivElement | null>(null)
   const [selected, setSelected] = useState<string | undefined>(undefined)
   const [screenId, setScreenId] = useState<string | undefined>(undefined)
@@ -86,29 +91,31 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
   const [ownerCompose, setOwnerCompose] = useState(false)
   const [ownerDraft, setOwnerDraft] = useState('')
   const [ownerError, setOwnerError] = useState<string | undefined>(undefined)
-  const sceneRef = useRef<{ destroy(): void; bossOrders(): void } | undefined>(undefined)
+  const [showSettings, setShowSettings] = useState(false)
+  const [showEvents, setShowEvents] = useState(false)
+  const [eventKey, setEventKey] = useState<string | undefined>(undefined)
+  const [search, setSearch] = useState('')
+  const [runningOnly, setRunningOnly] = useState(false)
+  const [projectId, setProjectId] = useState<string | undefined>(undefined)
+  const sceneRef = useRef<OfficeScene | undefined>(undefined)
+  const eventsRef = useRef<OfficeEvent[]>([])
+  const hierarchyRef = useRef<OfficeHierarchy | undefined>(undefined)
 
-  // 点击员工屏幕：后台冷会话的窗口从未打开，运行时会丢弃其实时帧
-  // （acceptLiveEvent 在 openState!=='open' 时直接 return），导致监控窗
-  // 只有 running 位而无内容。直接通过 binding/sessionOf 拿到该会话对象并
-  // 调 open()，在后台拉取历史窗口、开始接收实时帧——不切换当前会话、不跳
-  // 主视图。open() 幂等：已打开立即返回，加载中复用 promise，失败后下次点
-  // 击自动重试，因此不需要预热去重。
+  // 点击员工屏幕：0.2.2 起历史窗口由 retain 自动打开（SessionFace 没有 open()）。
+  // 监控窗的 useSelectedSnapshot 会持有该会话（watch → sessions.retain），
+  // 因此这里只切换监控目标，不切换当前会话、不跳主视图。
   const openScreen = useCallback((id: string): void => {
     setScreenId(id)
-    const sessions = props.sessions
-    if (sessions === undefined) return
-    const scoped = sessions.scope(id)
-    if (scoped === undefined) return
-    const face = sessions.sessionOf(scoped)
-    if (face === undefined) return
-    void face.open().catch(() => { /* 失败静默：下次点击自动重试 */ })
-  }, [props.sessions])
+  }, [])
 
   // 老板发号施令：与对话输入框同通道（prompt 'queue'），失败保留草稿并内联红字
   const sendOwnerOrder = useCallback((): void => {
-    const text = ownerDraft.trim()
-    if (text === '') return
+    const gate = checkOwnerOrder(getOfficeSettings(), ownerDraft)
+    if (!gate.ok) {
+      if (gate.reason === 'read-only') setOwnerError('只读模式下不能发送')
+      return
+    }
+    const text = gate.text
     const sessions = props.sessions
     const id = props.sessionId
     if (sessions === undefined) {
@@ -140,8 +147,8 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
     partial: s.partial,
     nodes: s.nodes,
   }))
-  const dataRef = useRef({ sessions, activity, sessionId: props.sessionId })
-  dataRef.current = { sessions, activity, sessionId: props.sessionId }
+  const dataRef = useRef({ sessions, activity, sessionId: props.sessionId, search, runningOnly, projectId })
+  dataRef.current = { sessions, activity, sessionId: props.sessionId, search, runningOnly, projectId }
   const stats = statsOf(sessions, props.sessionId)
   const queued = queuedCount(sessions, props.sessionId)
   // 直属子代理中正在跑的数量：底部字幕的监工位用它替代重复的 subagent started 汇报。
@@ -150,6 +157,8 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
   const feed = bossFeed(activity, runningChildren)
   const selectedSummary = selected !== undefined ? sessions.byId[selected] : undefined
   const selectedSnapshot = useSelectedSnapshot(selected, props.sessions)
+  const hierarchy = useMemo(() => buildHierarchy(sessions), [sessions])
+  const selectedNode = selected !== undefined ? hierarchy.nodes[selected] : undefined
   // 自动拍板弹窗的目标：优先总监（当前会话），否则第一头有待办的在场员工；
   // 被关掉（dismissedId）或正在信息卡里展示（selected）时不重复弹
   const autoPendingId = useMemo(() => {
@@ -166,35 +175,53 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
     if (dismissedId === undefined) return
     if (sessions.byId[dismissedId]?.pendingInteraction === undefined) setDismissedId(undefined)
   }, [sessions, dismissedId])
-  // 有 pending 的会话需要后台 open() 重放 manager 缓冲区的待审批帧，
-  // snapshot.pending 才会出现（冷会话的审批帧被缓冲，不进未打开会话的快照）。
-  const focusPending: { id: string; kind: PendingInteractionStatus; snapshot: OfficeConversationSnapshot | undefined } | undefined
-    = selectedSummary?.pendingInteraction !== undefined && selected !== undefined
-      ? { id: selected, kind: selectedSummary.pendingInteraction, snapshot: selectedSnapshot }
-      : autoPendingId !== undefined
-        ? { id: autoPendingId, kind: sessions.byId[autoPendingId]?.pendingInteraction ?? 'question', snapshot: pendingSnapshot }
-        : undefined
-  useEffect(() => {
-    const target = focusPending
-    if (target === undefined) return
-    const faceProps = props.sessions
-    if (faceProps === undefined) return
-    const scoped = faceProps.scope(target.id)
-    if (scoped === undefined) return
-    const face = faceProps.sessionOf(scoped)
-    if (face === undefined) return
-    if (target.kind === 'approval' && target.snapshot?.pending?.some(p => p.kind === 'approval')) return
-    void face.open().catch(error => { console.error('[dsh-office] 打开待审批会话失败:', error) })
-  }, [focusPending?.id, focusPending?.kind, focusPending?.snapshot?.pending, props.sessions])
   const screenSummary = screenId !== undefined ? sessions.byId[screenId] : undefined
   const screenSnapshot = useSelectedSnapshot(screenId, props.sessions)
+
+  // 指示・報告イベント：各セッションのスナップショット（現在＋監視/選択中）から抽出し重複排除。
+  // 追加の LLM/セッション呼び出しは一切行わない（純粋な読み取り変換）。
+  const officeEvents = useMemo<OfficeEvent[]>(() => {
+    const raw: OfficeEvent[] = []
+    const ids = new Set<string>()
+    ids.add(props.sessionId)
+    if (selected !== undefined) ids.add(selected)
+    if (screenId !== undefined) ids.add(screenId)
+    if (ownerCompose) ids.add(props.sessionId)
+    for (const id of ids) {
+      const snap = id === props.sessionId
+        ? { nodes: activity.nodes, runningCalls: activity.calls, partial: activity.partial, pending: undefined }
+        : id === selected
+          ? selectedSnapshot
+          : screenSnapshot
+      if (snap === undefined) continue
+      const ctx = { nameToId: catalogNameMap(sessions, id) }
+      raw.push(...extractSessionEvents(id, snap as OfficeConversationSnapshot, ctx))
+    }
+    for (const s of Object.values(sessions.byId)) {
+      const wait = approvalWaitEvent(s)
+      if (wait !== undefined) raw.push(wait)
+    }
+    return dedupeEvents(raw)
+  }, [sessions, props.sessionId, activity, selected, selectedSnapshot, screenId, screenSnapshot, ownerCompose])
+  eventsRef.current = officeEvents
+  hierarchyRef.current = hierarchy
+
+  useEffect(() => {
+    const scene = sceneRef.current
+    if (scene === undefined) return
+    scene.setQuality({
+      lowLoad: settings.lowLoad,
+      reducedEffects: settings.reducedEffects,
+      pauseWhenHidden: settings.pauseWhenHidden,
+    })
+  }, [settings.lowLoad, settings.reducedEffects, settings.pauseWhenHidden])
 
   useEffect(() => {
     const host = hostRef.current
     if (host === null) return
     const app = new Application()
     let disposed = false
-    let scene: { destroy(): void; bossOrders(): void } | undefined
+    let scene: OfficeScene | undefined
     let observer: ResizeObserver | undefined
 
     void app.init({ antialias: true, background: '#E8DCC8' }).then(() => {
@@ -203,12 +230,63 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
       scene = createOfficeScene(app, {
         list() {
           const d = dataRef.current
-          return toEmployees(d.sessions, d.sessionId, d.activity.calls, d.activity.partial, d.activity.nodes)
+          const all = toEmployees(d.sessions, d.sessionId, d.activity.calls, d.activity.partial, d.activity.nodes)
+          const s = getOfficeSettings()
+          const q = d.search.trim().toLowerCase()
+          const h = buildHierarchy(d.sessions)
+          return all.filter(e => {
+            if (d.runningOnly && e.status !== 'working' && !e.pending) return false
+            if (d.projectId !== undefined) {
+              const node = h.nodes[e.id]
+              if (node === undefined || node.projectId !== d.projectId) return false
+            }
+            if (q !== '') {
+              const node = h.nodes[e.id]
+              const hay = `${e.label} ${node?.projectName ?? ''} ${roleLabel(node)} ${node?.name ?? ''} ${e.id}`.toLowerCase()
+              if (!hay.includes(q)) return false
+            }
+            return true
+          })
+        },
+        events(): readonly SceneEvent[] {
+          const evRef = eventsRef.current
+          const h = hierarchyRef.current
+          if (h === undefined) return []
+          const out: SceneEvent[] = []
+          for (const e of evRef) {
+            const fromNode = h.nodes[e.fromId]
+            const toNode = e.toId !== undefined ? h.nodes[e.toId] : undefined
+            if (e.kind === 'approval-wait') {
+              // 待审批：从当事人飞向老板间（真实审批权在老板/原生面板手里）
+              if (fromNode !== undefined) {
+                out.push({ key: e.key, kind: e.kind, fromId: e.fromId, toId: 'the-owner', label: '等老板拍板' })
+              }
+              continue
+            }
+            const fromId = fromNode !== undefined ? e.fromId : undefined
+            const toId = toNode !== undefined ? e.toId : undefined
+            if (fromId === undefined && toId === undefined) continue
+            const body = formatEventBody(e, { maskBodies: getOfficeSettings().maskBodies, max: 26 })
+            const label = e.targetName ?? toNode?.label ?? body
+            out.push({
+              key: e.key,
+              kind: e.kind,
+              fromId: fromId ?? toId ?? e.fromId,
+              toId,
+              label,
+            })
+          }
+          return out
         },
       }, {
         onSelect: setSelected,
         onSelectScreen: openScreen,
         onOwnerTap: () => setOwnerCompose(true),
+        onEventTap: (key) => { setEventKey(key); setShowEvents(true) },
+      }, {
+        lowLoad: getOfficeSettings().lowLoad,
+        reducedEffects: getOfficeSettings().reducedEffects,
+        pauseWhenHidden: getOfficeSettings().pauseWhenHidden,
       })
       sceneRef.current = scene
       // 手动跟随宿主尺寸：面板宽度变化时画布可靠 resize（比内置 resizeTo 更稳）
@@ -233,11 +311,37 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
 
   return (
     <div ref={hostRef} style={{ width: '100%', height: '100%', minHeight: 320, position: 'relative' }}>
-      <div style={{ position: 'absolute', top: 10, left: 12, display: 'flex', gap: 6, zIndex: 10, pointerEvents: 'none' }}>
+      <div style={{ position: 'absolute', top: 10, left: 12, display: 'flex', gap: 6, zIndex: 10, pointerEvents: 'none', flexWrap: 'wrap', alignItems: 'center' }}>
         <Stat chip="🐑牛马总数" value={stats.total} color="#8A7A63" />
         <Stat chip="🔥搬砖中" value={stats.working} color="#D9714E" />
         <Stat chip="☕摸鱼中" value={stats.idle} color="#5B87C4" />
         {queued > 0 && <Stat chip="🚶排队中" value={queued} color="#A08A5F" />}
+      </div>
+      <div style={{ position: 'absolute', top: 44, left: 12, display: 'flex', gap: 6, zIndex: 10, flexWrap: 'wrap', alignItems: 'center', maxWidth: 'calc(100% - 240px)' }}>
+        <input
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+          placeholder="🔍 搜索名字/项目/职位…"
+          aria-label="搜索员工"
+          style={{ width: 150, border: '1px solid #D8CBB2', borderRadius: 8, padding: '4px 8px', fontSize: 12, background: 'rgba(255,255,255,0.94)', color: '#4A4034', outline: 'none' }}
+        />
+        <select
+          value={projectId ?? ''}
+          onChange={e => setProjectId(e.target.value === '' ? undefined : e.target.value)}
+          aria-label="按项目筛选"
+          style={{ border: '1px solid #D8CBB2', borderRadius: 8, padding: '4px 6px', fontSize: 12, background: 'rgba(255,255,255,0.94)', color: '#4A4034', maxWidth: 140 }}
+        >
+          <option value="">全部项目</option>
+          {hierarchy.departments.map(d => (
+            <option key={d.projectId} value={d.projectId}>{d.projectName}（{d.rootIds.length}）</option>
+          ))}
+        </select>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 12, color: '#6E6252', background: 'rgba(255,255,255,0.94)', borderRadius: 8, padding: '3px 7px', cursor: 'pointer' }}>
+          <input type="checkbox" checked={runningOnly} onChange={e => setRunningOnly(e.target.checked)} /> 只看搬砖中
+        </label>
+        <button onClick={() => { sceneRef.current?.resetView(); setProjectId(undefined); setRunningOnly(false); setSearch('') }} title="全景视图" style={TOOL_BTN}>🏢 全景</button>
+        <button onClick={() => setShowEvents(true)} title="指示与汇报记录" style={TOOL_BTN}>📨 记录{officeEvents.length > 0 ? ` ${officeEvents.length}` : ''}</button>
+        <button onClick={() => setShowSettings(s => !s)} title="显示设置" style={TOOL_BTN}>⚙️ 设置</button>
       </div>
       {feed !== undefined && (
         <div style={{ position: 'absolute', bottom: 12, left: '50%', transform: 'translateX(-50%)', zIndex: 10, background: 'rgba(255,255,255,0.92)', borderRadius: 999, padding: '4px 16px', fontSize: 13, color: '#6E6252', boxShadow: '0 2px 8px rgba(0,0,0,0.1)', fontWeight: 600, maxWidth: '72%', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -258,6 +362,9 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
           {ownerError !== undefined && (
             <div style={{ color: '#C0492F', fontSize: 12, marginBottom: 6 }}>发送失败：{ownerError}</div>
           )}
+          {settings.readOnly && (
+            <div style={{ color: '#9A8A72', fontSize: 12, marginBottom: 6 }}>只读模式中（不能发送）</div>
+          )}
           <div style={{ display: 'flex', gap: 6 }}>
             <input
               value={ownerDraft}
@@ -266,10 +373,11 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
                 if (e.key === 'Enter') sendOwnerOrder()
                 else if (e.key === 'Escape') setOwnerCompose(false)
               }}
+              disabled={settings.readOnly}
               placeholder="给总监下一道指令…"
-              style={{ flex: 1, border: '1px solid #E0D6C2', borderRadius: 8, padding: '6px 10px', fontSize: 13, outline: 'none', color: '#4A4034', background: '#FFFFFF', caretColor: '#4A4034' }}
+              style={{ flex: 1, border: '1px solid #E0D6C2', borderRadius: 8, padding: '6px 10px', fontSize: 13, outline: 'none', color: '#4A4034', background: settings.readOnly ? '#F2EDE2' : '#FFFFFF', caretColor: '#4A4034' }}
             />
-            <button onClick={sendOwnerOrder} style={{ border: 'none', borderRadius: 8, padding: '6px 14px', background: '#5B9E7D', color: '#fff', fontWeight: 700, cursor: 'pointer', fontSize: 13 }}>发送</button>
+            <button onClick={sendOwnerOrder} disabled={settings.readOnly} style={{ border: 'none', borderRadius: 8, padding: '6px 14px', background: settings.readOnly ? '#B9CDBF' : '#5B9E7D', color: '#fff', fontWeight: 700, cursor: settings.readOnly ? 'default' : 'pointer', fontSize: 13 }}>发送</button>
           </div>
         </div>
       )}
@@ -286,7 +394,18 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
           <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '5px 12px', marginTop: 10, paddingTop: 10, borderTop: '1px solid #F0EAE0', color: '#6E6252' }}>
             <span style={{ color: '#9A8A72' }}>物种</span><span>{speciesOf(selectedSummary.id)}</span>
             <span style={{ color: '#9A8A72' }}>状态</span><span style={{ fontWeight: 600, color: statusColor(selectedSummary) }}>{statusLabel(selectedSummary)}</span>
-            <span style={{ color: '#9A8A72' }}>职位</span><span>{selectedSummary.parentId === undefined ? '总监牛马' : '打工牛马'}</span>
+            <span style={{ color: '#9A8A72' }}>职位</span><span>{roleLabel(selectedNode)}</span>
+            <span style={{ color: '#9A8A72' }}>项目</span><span>{selectedNode?.projectName ?? '不明'}</span>
+            {selectedNode?.name !== undefined && (
+              <>
+                <span style={{ color: '#9A8A72' }}>代号</span><span>{selectedNode.name}</span>
+              </>
+            )}
+            {selectedNode?.parentUnknown === true && (
+              <>
+                <span style={{ color: '#9A8A72' }}>上级</span><span style={{ color: '#B56A2A' }}>不明</span>
+              </>
+            )}
             {selectedSnapshot !== undefined && (
               <>
                 <span style={{ color: '#9A8A72' }}>当前</span>
@@ -298,6 +417,7 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
             <PendingCard
               kind={selectedSummary.pendingInteraction}
               snapshot={selectedSnapshot}
+              readOnly={settings.readOnly}
               onGoThere={() => props.sessions?.open(selectedSummary.id)}
             />
           )}
@@ -316,6 +436,7 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
           <PendingCard
             kind={sessions.byId[autoPendingId]?.pendingInteraction ?? 'approval'}
             snapshot={pendingSnapshot}
+            readOnly={settings.readOnly}
             onGoThere={() => props.sessions?.open(autoPendingId)}
           />
         </div>
@@ -328,6 +449,162 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
           onClose={() => setScreenId(undefined)}
         />
       )}
+      {showSettings && (
+        <SettingsPanel
+          settings={settings}
+          onChange={p => setOfficeSettings(p)}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+      {showEvents && (
+        <EventsPanel
+          events={officeEvents}
+          initialKey={eventKey}
+          maskBodies={settings.maskBodies}
+          onClose={() => { setShowEvents(false); setEventKey(undefined) }}
+          onSelect={setSelected}
+        />
+      )}
+      <div style={{ position: 'absolute', top: 12, right: 12, zIndex: 9, display: 'flex', gap: 6, flexDirection: 'column', alignItems: 'flex-end', pointerEvents: 'none' }}>
+        {hierarchy.departments.length > 0 && !selectedSummary && (
+          <div style={{ pointerEvents: 'auto', background: 'rgba(255,255,255,0.94)', borderRadius: 10, padding: '8px 10px', fontSize: 12, color: '#4A4034', boxShadow: '0 2px 8px rgba(0,0,0,0.08)', maxWidth: 220 }}>
+            <div style={{ fontWeight: 700, color: '#8A7A63', marginBottom: 4 }}>部署</div>
+            {hierarchy.departments.map(d => (
+              <button
+                key={d.projectId}
+                onClick={() => { setProjectId(d.projectId); sceneRef.current?.focusProject(d.projectId) }}
+                title="聚焦此项目"
+                style={{ display: 'flex', width: '100%', justifyContent: 'space-between', gap: 8, border: 'none', background: projectId === d.projectId ? '#F1E7D2' : 'transparent', borderRadius: 6, padding: '3px 6px', cursor: 'pointer', color: '#5A4F40', fontSize: 12 }}
+              >
+                <span>{d.projectName}</span>
+                <span style={{ color: '#9A8A72' }}>{d.rootIds.length}根</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+const TOOL_BTN: import('react').CSSProperties = {
+  border: '1px solid #D8CBB2', borderRadius: 8, padding: '4px 9px', fontSize: 12,
+  background: 'rgba(255,255,255,0.94)', color: '#4A4034', cursor: 'pointer', fontWeight: 600,
+}
+
+function SettingsPanel({
+  settings, onChange, onClose,
+}: {
+  settings: OfficeSettings
+  onChange: (patch: Partial<OfficeSettings>) => void
+  onClose: () => void
+}): React.ReactElement {
+  const rows: Array<{ key: keyof OfficeSettings; label: string; hint: string }> = [
+    { key: 'readOnly', label: '只读模式', hint: '禁用发送与批准（仅查看）' },
+    { key: 'maskBodies', label: '遮罩正文', hint: '在本地隐藏指示与汇报正文' },
+    { key: 'lowLoad', label: '低负载模式', hint: '限制到约15fps以减轻绘制' },
+    { key: 'reducedEffects', label: '减弱演出', hint: '省略卡片、粒子和闲逛' },
+    { key: 'pauseWhenHidden', label: '隐藏时暂停', hint: '标签页不可见时停止绘制更新' },
+  ]
+  return (
+    <div
+      onClick={onClose}
+      style={{ position: 'absolute', inset: 0, zIndex: 25, background: 'rgba(60,48,30,0.28)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+    >
+      <div onClick={e => e.stopPropagation()} style={{ background: '#FBF8F1', borderRadius: 14, padding: '14px 16px', width: 'min(380px, 92%)', boxShadow: '0 18px 48px rgba(0,0,0,0.28)', fontSize: 13, color: '#4A4034' }}>
+        <div style={{ display: 'flex', alignItems: 'center', marginBottom: 10 }}>
+          <div style={{ fontWeight: 700, fontSize: 15, flex: 1 }}>⚙️ 显示设置</div>
+          <button onClick={onClose} aria-label="关闭" title="关闭" style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', fontSize: 15 }}>✕</button>
+        </div>
+        {rows.map(r => (
+          <label key={r.key} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, padding: '6px 0', cursor: 'pointer', borderBottom: '1px dashed #EDE5D4' }}>
+            <input type="checkbox" checked={settings[r.key]} onChange={e => onChange({ [r.key]: e.target.checked })} style={{ marginTop: 2 }} />
+            <span>
+              <span style={{ fontWeight: 600 }}>{r.label}</span>
+              <div style={{ fontSize: 11, color: '#9A8A72' }}>{r.hint}</div>
+            </span>
+          </label>
+        ))}
+        <div style={{ fontSize: 11, color: '#9A8A72', marginTop: 8 }}>设置只保存在当前浏览器（localStorage）。</div>
+      </div>
+    </div>
+  )
+}
+
+function EventsPanel({
+  events, initialKey, maskBodies, onClose, onSelect,
+}: {
+  events: readonly OfficeEvent[]
+  initialKey: string | undefined
+  maskBodies: boolean
+  onClose: () => void
+  onSelect: (id: string) => void
+}): React.ReactElement {
+  const [filter, setFilter] = useState<'all' | 'instruction' | 'report'>('all')
+  const [expanded, setExpanded] = useState<string | undefined>(initialKey)
+  const shown = useMemo(() => {
+    const list = filter === 'all' ? events : events.filter(e => e.kind === filter)
+    return [...list].sort((a, b) => b.time - a.time).slice(0, 200)
+  }, [events, filter])
+  const byKey = useMemo(() => new Map(shown.map(e => [e.key, e])), [shown])
+
+  useEffect(() => {
+    if (initialKey !== undefined) setExpanded(initialKey)
+  }, [initialKey])
+
+  const selectedEvent = expanded !== undefined ? byKey.get(expanded) ?? events.find(e => e.key === expanded) : undefined
+  return (
+    <div
+      onClick={onClose}
+      style={{ position: 'absolute', inset: 0, zIndex: 24, background: 'rgba(60,48,30,0.32)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}
+    >
+      <div
+        onClick={e => e.stopPropagation()}
+        style={{ background: '#FBF8F1', borderRadius: 14, width: 'min(620px, 96%)', maxHeight: '82%', display: 'flex', flexDirection: 'column', boxShadow: '0 18px 48px rgba(0,0,0,0.28)', overflow: 'hidden' }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '12px 16px', borderBottom: '1px solid #ECE3D2', background: '#F5EEE0' }}>
+          <div style={{ fontWeight: 700, fontSize: 15, color: '#4A4034', flex: 1 }}>📨 指示与汇报记录（{events.length}条）</div>
+          {(['all', 'instruction', 'report'] as const).map(f => (
+            <button key={f} onClick={() => setFilter(f)} style={{ ...TOOL_BTN, background: filter === f ? '#E7D9BF' : 'transparent' }}>
+              {f === 'all' ? '全部' : f === 'instruction' ? '指示' : '汇报'}
+            </button>
+          ))}
+          <button onClick={onClose} aria-label="关闭" title="关闭" style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', fontSize: 15 }}>✕</button>
+        </div>
+        <div style={{ overflowY: 'auto', padding: '8px 16px' }}>
+          {shown.length === 0
+            ? <div style={{ color: '#A99B82', padding: '22px 0', textAlign: 'center' }}>还没有记录（仅查看，不会发起新的 LLM 调用）</div>
+            : shown.map(e => {
+                const isOpen = selectedEvent?.key === e.key
+                const time = e.timeUnknown || e.time <= 0 ? '时间未知' : new Date(e.time).toLocaleTimeString()
+                return (
+                  <div key={e.key} style={{ borderBottom: '1px dashed #EDE5D4', padding: '8px 0' }}>
+                    <button onClick={() => setExpanded(isOpen ? undefined : e.key)} style={{ display: 'flex', width: '100%', gap: 8, alignItems: 'baseline', border: 'none', background: 'transparent', cursor: 'pointer', textAlign: 'left', padding: 0, color: '#4A4034', fontSize: 12.5 }}>
+                      <span style={{ fontWeight: 700, color: e.kind === 'report' ? '#5B9E7D' : e.kind === 'error' ? '#C0492F' : '#4A7AA8', flex: 'none' }}>{eventKindLabel(e)}</span>
+                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {employeeName(e.fromId)}{e.targetName !== undefined ? ` → ${e.targetName}` : e.toId !== undefined ? ` → ${employeeName(e.toId)}` : ''}{e.targetUnknown ? '（对象不明）' : ''}
+                      </span>
+                      <span style={{ color: '#9A8A72', fontSize: 11, flex: 'none' }}>{time}</span>
+                    </button>
+                    {isOpen && (
+                      <div style={{ marginTop: 6, background: '#F5EEE0', borderRadius: 8, padding: '8px 10px', fontSize: 12, color: '#5A4F40' }}>
+                        <div style={{ display: 'flex', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
+                          <button onClick={() => { onSelect(e.fromId); onClose() }} style={{ ...TOOL_BTN, padding: '2px 8px' }}>查看发送方</button>
+                          {e.toId !== undefined && <button onClick={() => { onSelect(e.toId as string); onClose() }} style={{ ...TOOL_BTN, padding: '2px 8px' }}>查看接收方</button>}
+                        </div>
+                        <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 200, overflowY: 'auto' }}>
+                          {formatEventBody(e, { maskBodies, max: 2000 })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+        </div>
+        <div style={{ padding: '8px 16px', borderTop: '1px solid #ECE3D2', fontSize: 11, color: '#9A8A72' }}>
+          来源：send_message / subagent / agent-message / subagent-settled / pendingInteraction。取不到正文时显示「不明」。
+        </div>
+      </div>
     </div>
   )
 }
@@ -340,11 +617,12 @@ type ApprovalOutcome = 'allowed-once' | 'rejected'
  * 按钮在 respond 发出后本地禁用，待 approval/resolved 帧移除 pending（帧驱动）。
  */
 function PendingCard({
-  kind, snapshot, onGoThere,
+  kind, snapshot, onGoThere, readOnly = false,
 }: {
   kind: 'approval' | 'plan-review' | 'question'
   snapshot: OfficeConversationSnapshot | undefined
   onGoThere: () => void
+  readOnly?: boolean
 }): React.ReactElement {
   const [answered, setAnswered] = useState<{ key: string; outcome: ApprovalOutcome } | null>(null)
   const [failure, setFailure] = useState<{ key: string; message: string } | null>(null)
@@ -373,7 +651,7 @@ function PendingCard({
   const error = failure !== null && failure.key === approval?.key ? failure.message : null
 
   const answer = (outcome: ApprovalOutcome): void => {
-    if (approval === undefined || busy) return
+    if (approval === undefined || busy || readOnly) return
     if (payload?.approvalId === undefined) {
       setFailure({ key: approval.key, message: '审批内容不完整（缺 approvalId），请到原生面板处理' })
       return
@@ -410,16 +688,19 @@ function PendingCard({
               <div style={{ marginTop: 4, fontSize: 12, color: '#6E6252', lineHeight: 1.5, maxHeight: 64, overflowY: 'auto' }}>{reason}</div>
             )}
             {error !== null && <div style={{ marginTop: 6, fontSize: 12, color: '#C0492F' }}>{error}</div>}
+            {readOnly && (
+              <div style={{ marginTop: 6, fontSize: 12, color: '#9A8A72' }}>只读模式下不能批准或拒绝（仅查看）</div>
+            )}
             <div style={{ display: 'flex', gap: 8, marginTop: 9 }}>
               <button
                 onClick={() => answer('allowed-once')}
-                disabled={busy}
-                style={{ flex: 1, border: 'none', borderRadius: 8, padding: '7px 0', background: !busy ? '#5B9E7D' : '#B9CDBF', color: '#fff', fontWeight: 700, cursor: !busy ? 'pointer' : 'default', fontSize: 13 }}
+                disabled={busy || readOnly}
+                style={{ flex: 1, border: 'none', borderRadius: 8, padding: '7px 0', background: !busy && !readOnly ? '#5B9E7D' : '#B9CDBF', color: '#fff', fontWeight: 700, cursor: !busy && !readOnly ? 'pointer' : 'default', fontSize: 13 }}
               >{busy && answered !== null && answered.outcome === 'allowed-once' ? '已批准…' : '批准'}</button>
               <button
                 onClick={() => answer('rejected')}
-                disabled={busy}
-                style={{ flex: 1, border: 'none', borderRadius: 8, padding: '7px 0', background: !busy ? '#C06A4E' : '#D5B3A8', color: '#fff', fontWeight: 700, cursor: !busy ? 'pointer' : 'default', fontSize: 13 }}
+                disabled={busy || readOnly}
+                style={{ flex: 1, border: 'none', borderRadius: 8, padding: '7px 0', background: !busy && !readOnly ? '#C06A4E' : '#D5B3A8', color: '#fff', fontWeight: 700, cursor: !busy && !readOnly ? 'pointer' : 'default', fontSize: 13 }}
               >{busy && answered !== null && answered.outcome === 'rejected' ? '已拒绝…' : '拒绝'}</button>
             </div>
           </>
