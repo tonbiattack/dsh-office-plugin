@@ -14,6 +14,7 @@
  * 重複排除用の安定キーを持ち、履歴再読み込みでも同じイベントは 1 回だけになる。
  */
 import type { OfficeConversationSnapshot, OfficeNode, OfficeSessionSummary } from './runtimeTypes.ts'
+import { translate } from './i18n.ts'
 
 export type OfficeEventKind = 'instruction' | 'report' | 'start' | 'error' | 'approval-wait'
 export type OfficeEventOutcome = 'running' | 'ok' | 'error' | 'waiting' | 'unknown'
@@ -405,17 +406,17 @@ function closeInTime(a: OfficeEvent, b: OfficeEvent): boolean {
 /** 显示用正文：开启遮罩时隐藏，否则只做本地截断（纯本地处理） */
 export function formatEventBody(event: OfficeEvent, opts: { maskBodies: boolean; max?: number }): string {
   const max = opts.max ?? 120
-  if (event.body === undefined) return event.bodyUnknown ? '不明（取不到正文）' : ''
-  const raw = opts.maskBodies ? '•••（正文已在设置中遮罩）' : event.body.replace(/\s+/g, ' ').trim()
+  if (event.body === undefined) return event.bodyUnknown ? translate('events.bodyUnknown') : ''
+  const raw = opts.maskBodies ? translate('events.bodyMasked') : event.body.replace(/\s+/g, ' ').trim()
   if (opts.maskBodies) return raw
   return raw.length <= max ? raw : `${raw.slice(0, max)}…`
 }
 
-/** 事件类型的中文标签 */
+/** 事件类型的显示标签（按当前语言） */
 export function eventKindLabel(e: OfficeEvent): string {
-  if (e.kind === 'approval-wait') return '等待批准'
-  if (e.kind === 'error') return '出错'
-  if (e.kind === 'start') return '启动'
-  if (e.kind === 'report') return e.outcome === 'error' ? '汇报（异常结束）' : '汇报'
-  return e.outcome === 'running' ? '指示（发送中）' : e.outcome === 'error' ? '指示（失败）' : '指示'
+  if (e.kind === 'approval-wait') return translate('eventKind.approvalWait')
+  if (e.kind === 'error') return translate('eventKind.error')
+  if (e.kind === 'start') return translate('eventKind.start')
+  if (e.kind === 'report') return e.outcome === 'error' ? translate('eventKind.reportError') : translate('eventKind.report')
+  return e.outcome === 'running' ? translate('eventKind.instructionRunning') : e.outcome === 'error' ? translate('eventKind.instructionError') : translate('eventKind.instruction')
 }

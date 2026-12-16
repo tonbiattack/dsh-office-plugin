@@ -2,6 +2,7 @@
  * 自定义人名：按稳定 key（session id 或 'the-owner' 老板）存到 localStorage，
  * 刷新后保留。场景名牌与信息卡共享同一份，改动经订阅实时同步。
  */
+import { translate } from './i18n.ts'
 
 const STORAGE_KEY = 'dsh-office.custom-names.v1'
 
@@ -71,7 +72,7 @@ export function namesVersion(): number {
 export const OWNER_KEY = 'the-owner'
 export const OWNER_DEFAULT_NAME = '老板'
 
-/** 老板显示名：自定义优先，否则「老板」 */
+/** 老板显示名：自定义优先，否则按当前语言显示「老板」 */
 export function ownerName(): string {
-  return getCustomName(OWNER_KEY) ?? OWNER_DEFAULT_NAME
+  return getCustomName(OWNER_KEY) ?? translate('common.owner')
 }

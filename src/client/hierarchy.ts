@@ -4,6 +4,7 @@
  * 不发起任何会话或 LLM 调用；绝不把当前选中会话当作全局父节点。
  */
 import type { OfficeSessionsState, OfficeSessionSummary } from './runtimeTypes.ts'
+import { translate } from './i18n.ts'
 
 export type HierarchyStatus = 'working' | 'waiting' | 'completed' | 'idle'
 
@@ -48,6 +49,7 @@ export interface OfficeHierarchy {
 }
 
 export const UNKNOWN_PROJECT_ID = '__unknown__'
+/** 未知 프로젝트의 표시명（当前语言翻译后的结果） */
 export const UNKNOWN_PROJECT_NAME = '不明'
 
 interface SummaryLike {
@@ -188,7 +190,7 @@ export function buildHierarchy(state: OfficeSessionsState): OfficeHierarchy {
   const projectPath = new Map<string, string>()
   for (const p of state.projects) {
     const name = p.title.trim() !== '' ? p.title.trim() : baseName(p.path)
-    projectNames[p.workspaceId] = name !== '' ? name : UNKNOWN_PROJECT_NAME
+    projectNames[p.workspaceId] = name !== '' ? name : translate('common.unknown')
     projectPath.set(p.workspaceId, p.path)
     for (const sid of p.sessionIds) {
       if (!sessionProject.has(sid)) sessionProject.set(sid, p.workspaceId)
@@ -257,7 +259,7 @@ export function buildHierarchy(state: OfficeSessionsState): OfficeHierarchy {
     }
   }
   if (roots.some(r => rootProject.get(r) === UNKNOWN_PROJECT_ID)) {
-    projectNames[UNKNOWN_PROJECT_ID] = UNKNOWN_PROJECT_NAME
+    projectNames[UNKNOWN_PROJECT_ID] = translate('common.unknown')
   }
 
   // ---- 节点 ----
@@ -269,7 +271,7 @@ export function buildHierarchy(state: OfficeSessionsState): OfficeHierarchy {
     const raw = rawParent.get(id)
     const rootId = rootOf.get(id) ?? id
     const projectId = rootProject.get(rootId) ?? UNKNOWN_PROJECT_ID
-    const projectName = projectNames[projectId] ?? UNKNOWN_PROJECT_NAME
+    const projectName = projectNames[projectId] ?? translate('common.unknown')
     const label = s?.displayTitle?.trim()
       || s?.title?.trim()
       || meta?.label?.trim()
@@ -311,7 +313,7 @@ export function buildHierarchy(state: OfficeSessionsState): OfficeHierarchy {
   const deptMap = new Map<string, HierarchyDepartment>()
   for (const rootId of roots) {
     const projectId = rootProject.get(rootId) ?? UNKNOWN_PROJECT_ID
-    const projectName = projectNames[projectId] ?? UNKNOWN_PROJECT_NAME
+    const projectName = projectNames[projectId] ?? translate('common.unknown')
     const dept = deptMap.get(projectId)
     if (dept === undefined) deptMap.set(projectId, { projectId, projectName, rootIds: [rootId] })
     else dept.rootIds.push(rootId)
@@ -341,9 +343,9 @@ export function buildHierarchy(state: OfficeSessionsState): OfficeHierarchy {
 
 /** 供 UI 显示的职位名 */
 export function roleLabel(node: HierarchyNode | undefined): string {
-  if (node === undefined) return '不明'
-  if (node.depth === 0) return '总监'
-  return node.role === 'manager' ? '管理员' : '作业员'
+  if (node === undefined) return translate('role.unknown')
+  if (node.depth === 0) return translate('role.director')
+  return node.role === 'manager' ? translate('role.manager') : translate('role.worker')
 }
 
 /** 取某父会话的 catalog 名字 → 子 id 映射（事件解析用） */
@@ -360,12 +362,12 @@ export function catalogNameMap(state: OfficeSessionsState, parentId: string): Re
 /** 取父节点显示名（信息卡用） */
 export function parentLabel(state: OfficeSessionsState, hierarchy: OfficeHierarchy, id: string): string {
   const node = hierarchy.nodes[id]
-  if (node === undefined) return '不明'
+  if (node === undefined) return translate('common.unknown')
   if (node.parentId !== undefined) {
     const parent = hierarchy.nodes[node.parentId] ?? (state.byId[node.parentId] ? undefined : undefined)
     return parent?.label ?? state.byId[node.parentId]?.displayTitle?.trim() ?? node.parentId.slice(0, 8)
   }
-  return node.parentUnknown ? `${UNKNOWN_PROJECT_NAME}（${node.rawParentId?.slice(0, 8) ?? '?'}）` : '—'
+  return node.parentUnknown ? `${translate('common.unknown')}（${node.rawParentId?.slice(0, 8) ?? '?'}）` : '—'
 }
 
 export type { OfficeSessionSummary }

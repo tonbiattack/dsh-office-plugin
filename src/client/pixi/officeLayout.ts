@@ -1,4 +1,5 @@
 import type { ObstacleRect } from './pathfinding.ts'
+import { translate } from '../i18n.ts'
 
 /** 场景虚拟坐标系：1600x1000，摄像机自动缩放适配视口 */
 export const WORLD_W = 1600
@@ -211,23 +212,23 @@ export function deskObstacle(slot: DeskSlot, scale = 1): ObstacleRect {
 export function wanderTargets(): Array<{ x: number; y: number; hint: string }> {
   return [
     // 茶水间（经右墙门洞进入）
-    { x: 170, y: 306, hint: '接杯咖啡' },
-    { x: 170, y: 282, hint: '接点水' },
-    { x: 230, y: 316, hint: '茶水间聊两句' },
+    { x: 170, y: 306, hint: translate('wander.coffee') },
+    { x: 170, y: 282, hint: translate('wander.water') },
+    { x: 230, y: 316, hint: translate('wander.pantryChat') },
     // 休息活动室（经右墙门洞进入）
-    { x: 266, y: 600, hint: '沙发边瘫一会儿' },
-    { x: 266, y: 678, hint: '翻翻杂志' },
-    { x: 168, y: 848, hint: '找本书看' },
-    { x: 266, y: 560, hint: '休息区遛遛' },
+    { x: 266, y: 600, hint: translate('wander.sofa') },
+    { x: 266, y: 678, hint: translate('wander.magazine') },
+    { x: 168, y: 848, hint: translate('wander.book') },
+    { x: 266, y: 560, hint: translate('wander.lounge') },
     // 会议室（经左墙门洞进入）
-    { x: 1414, y: 244, hint: '看看白板' },
-    { x: 1440, y: 398, hint: '开个小会' },
+    { x: 1414, y: 244, hint: translate('wander.whiteboard') },
+    { x: 1440, y: 398, hint: translate('wander.meeting') },
     // 办公区与走廊
-    { x: 480, y: 470, hint: '望望窗外' },
-    { x: 790, y: 470, hint: '活动活动' },
-    { x: 1100, y: 470, hint: '伸个懒腰' },
-    { x: 790, y: 936, hint: '溜达一圈' },
-    { x: 1230, y: 470, hint: '走廊透口气' },
+    { x: 480, y: 470, hint: translate('wander.window') },
+    { x: 790, y: 470, hint: translate('wander.stretch') },
+    { x: 1100, y: 470, hint: translate('wander.yawn') },
+    { x: 790, y: 936, hint: translate('wander.walk') },
+    { x: 1230, y: 470, hint: translate('wander.corridor') },
     // 老板办公室不设闲逛点：牛马别去打扰老板
   ]
 }
@@ -235,10 +236,10 @@ export function wanderTargets(): Array<{ x: number; y: number; hint: string }> {
 /** 老板办公室内部活动点（老板专属，均在房内可走区域，牛马不来） */
 export function bossOfficeStrolls(): Array<{ x: number; y: number; hint: string }> {
   return [
-    { x: 1395, y: 618, hint: '翻翻文件' },
-    { x: 1470, y: 624, hint: '看看报表' },
-    { x: 1385, y: 856, hint: '浇浇花' },
-    { x: 1452, y: 842, hint: '站会儿透透气' },
-    { x: 1310, y: 486, hint: '门口听听动静' },
+    { x: 1395, y: 618, hint: translate('bossStroll.files') },
+    { x: 1470, y: 624, hint: translate('bossStroll.reports') },
+    { x: 1385, y: 856, hint: translate('bossStroll.water') },
+    { x: 1452, y: 842, hint: translate('bossStroll.air') },
+    { x: 1310, y: 486, hint: translate('bossStroll.door') },
   ]
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0 (2026-12-16)
+
+- 日本語対応：`ctx.locale`（`@deepseek-ai/dsh-client-locale`）で `dsh-office` 名前空間に zh / en / ja の辞書を登録し、DSH の現在言語に追従。UI ラベル、ステータス、イベント種別、部署・部屋ラベル、吹き出し台詞を実行時に翻訳（言語切替は再読み込み不要）。locale サービス未注入時は簡体字中国語にフォールバック
+- `dsh.client.inject` に `@deepseek-ai/dsh-client-locale` を追加、`src/client/i18n.ts` を新設（`translate` / `useOfficeLocale` / `setOfficeLocale`）
+- テスト：8 ファイル 52 テスト（i18n 辞書のキー一致・フォールバック・言語切替を追加）
+
 ## 0.4.0 (2026-12-16)
 
 - 适配 dsh 0.2.2-rc.5：`uiSession.pendingInteractions` → `uiSession.sessionStatus`（Map<SessionId, SessionStatus>），`ISessions.open()` 移除改由 `uiWorkspace.openSession()`，历史窗口通过 `sessions.retain` 持有（引用计数），子代理启动结果为 `started subagent <name>`（名字而非 UUID），会话项目归属取 `workspaces.list` 的 `sessionIds`；`dsh.client.inject` 增加 ui-workspace / api-workspace-controller；**不再兼容 0.1.5**

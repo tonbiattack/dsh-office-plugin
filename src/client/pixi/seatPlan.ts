@@ -5,6 +5,7 @@
  */
 import type { EmployeeInfo } from './employee.ts'
 import { ZONE_OFFICE, type DeskSlot, type ZoneRect } from './officeLayout.ts'
+import { translate } from '../i18n.ts'
 
 export interface DepartmentPlan {
   projectId: string
@@ -42,7 +43,7 @@ export function computeSeatPlan(employees: readonly EmployeeInfo[]): SeatPlan {
     const key = e.projectId ?? '__unknown__'
     let d = depts.get(key)
     if (d === undefined) {
-      d = { projectName: e.projectName ?? '不明', managers: [], workers: [] }
+      d = { projectName: e.projectName ?? translate('common.unknown'), managers: [], workers: [] }
       depts.set(key, d)
       order.push(key)
     }

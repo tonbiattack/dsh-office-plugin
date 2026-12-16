@@ -2,6 +2,7 @@ import type { EmployeeInfo, EmployeeStatus } from './pixi/employee.ts'
 import { hashString, lookFor } from './pixi/palette.ts'
 import { getCustomName, OWNER_DEFAULT_NAME, OWNER_KEY } from './names.ts'
 import { buildHierarchy, type HierarchyNode, type OfficeHierarchy } from './hierarchy.ts'
+import { activeLocaleId, translate } from './i18n.ts'
 
 export { OWNER_KEY, OWNER_DEFAULT_NAME }
 import type {
@@ -50,13 +51,13 @@ function bossDetail(
   if (partial !== null) {
     const text = blocksText(partial.blocks)
     if (text !== '') return truncate(text, 42)
-    if (hasReasoning(partial.blocks)) return '思考中…'
+    if (hasReasoning(partial.blocks)) return translate('activity.thinking')
   }
   const name = calls[0]?.name
-  if (name !== undefined && name !== '') return `干活：${name}`
+  if (name !== undefined && name !== '') return translate('activity.working', { name })
   const latest = latestNodeActivity(nodes)
   if (latest !== undefined) return latest
-  return partial !== null ? '奋笔疾书中…' : undefined
+  return partial !== null ? translate('activity.writing') : undefined
 }
 
 /** 只扫描轨迹尾部，防止多 agent 汇报累积海量节点时全量遍历卡住 */
@@ -69,14 +70,14 @@ function latestNodeActivity(nodes: readonly OfficeNode[]): string | undefined {
     const node = nodes[i]
     if (isToolResult(node)) {
       const name = node.name ?? node.call?.name
-      const head = name !== undefined && name !== '' ? `汇报：${name}` : '汇报完成'
-      if (node.isError) return `${head} · 出错了`
+      const head = name !== undefined && name !== '' ? translate('activity.report', { name }) : translate('activity.reportDone')
+      if (node.isError) return `${head}${translate('activity.errorSuffix')}`
       const preview = (node.content ?? []).map(b => b.text ?? '').filter(t => t !== '').join(' ').trim()
       return preview === '' ? head : `${head} · ${truncate(preview, 24)}`
     }
     if (isAssistant(node)) {
       const text = blocksText(node.blocks)
-      if (text !== '') return `说：${truncate(text, 36)}`
+      if (text !== '') return translate('activity.saying', { text: truncate(text, 36) })
     }
   }
   return undefined
@@ -85,13 +86,17 @@ function latestNodeActivity(nodes: readonly OfficeNode[]): string | undefined {
 /** 任意会话的当前活动摘要（点击员工信息卡展示其正在负责的工作） */
 export function sessionActivity(s: OfficeConversationSnapshot): string | undefined {
   const detail = bossDetail(s.partial, s.runningCalls, s.nodes)
-  return detail ?? (s.running ? '搬砖中…' : undefined)
+  return detail ?? (s.running ? translate('activity.workingHard') : undefined)
 }
 
 /** 工位监控窗口里的一条工作条目 */
 export interface WorkLine {
   kind: 'thinking' | 'saying' | 'tool' | 'report'
   text: string
+  /** 派活行标记（用于折叠连续派活，不依赖本地化文本） */
+  tag?: 'assign'
+  /** 折叠后的派活数量 */
+  count?: number
 }
 
 /** 最多回看的轨迹节点数（与 bossDetail 扫描尾部保持一致，避免海量节点遍历） */
@@ -119,23 +124,23 @@ export function sessionWork(s: OfficeConversationSnapshot): WorkLine[] {
       const preview = (node.content ?? []).map(b => b.text ?? '').filter(t => t !== '').join(' ').trim()
       const started = name === 'subagent' ? /started subagent\s+(.+?)\s*$/i.exec(preview) : null
       if (started !== null) {
-        lines.push({ kind: 'tool', text: `派活 → ${started[1]}` })
+        lines.push({ kind: 'tool', text: translate('work.assign', { name: started[1] }), tag: 'assign', count: 1 })
         continue
       }
       if (name === 'send_message') {
         const args = parseArgs(node.args ?? node.call?.argsRaw)
         const agent = typeof args?.agent === 'string' ? args.agent : undefined
         const msg = typeof args?.message === 'string' ? args.message : preview
-        lines.push({ kind: 'report', text: `指示 → ${agent ?? '不明'}: ${truncate(msg, 200)}` })
+        lines.push({ kind: 'report', text: translate('work.instruction', { agent: agent ?? translate('common.unknown'), message: truncate(msg, 200) }) })
         continue
       }
-      lines.push({ kind: 'report', text: preview === '' ? name : `${name}: ${truncate(preview, 200)}` })
+      lines.push({ kind: 'report', text: preview === '' ? name : translate('work.toolResult', { name, preview: truncate(preview, 200) }) })
     }
   }
   if (s.partial !== null) {
     const text = blocksText(s.partial.blocks)
     if (text !== '') lines.push({ kind: 'saying', text: presentText(text, 400) })
-    else if (hasReasoning(s.partial.blocks)) lines.push({ kind: 'thinking', text: '思考中…' })
+    else if (hasReasoning(s.partial.blocks)) lines.push({ kind: 'thinking', text: translate('activity.thinking') })
   }
   for (const call of s.runningCalls) {
     const args = call.argsRaw.trim()
@@ -145,11 +150,10 @@ export function sessionWork(s: OfficeConversationSnapshot): WorkLine[] {
   const collapsed: WorkLine[] = []
   for (const line of lines) {
     const prev = collapsed[collapsed.length - 1]
-    if (prev !== undefined && line.kind === 'tool' && prev.kind === 'tool'
-      && line.text.startsWith('派活 → ') && prev.text.startsWith('派活 → ')) {
-      const n = /^派活 → .*?(?:\s*×(\d+))?$/.exec(prev.text)
-      const count = n !== null && n[1] !== undefined ? Number(n[1]) + 1 : 2
-      prev.text = `派活 → 牛马上岗 ×${count}`
+    if (prev !== undefined && line.tag === 'assign' && prev.tag === 'assign') {
+      const count = (prev.count ?? 1) + 1
+      prev.count = count
+      prev.text = translate('work.assignMany', { count })
     } else {
       collapsed.push(line)
     }
@@ -193,12 +197,12 @@ export function bossFeed(
   if (partial !== null) {
     const text = blocksText(partial.blocks)
     if (text !== '') return { kind: 'stream', text: truncate(text, 64) }
-    if (hasReasoning(partial.blocks)) return { kind: 'stream', text: '思考中…' }
+    if (hasReasoning(partial.blocks)) return { kind: 'stream', text: translate('activity.thinking') }
   }
   const name = calls[0]?.name
-  if (name !== undefined && name !== '') return { kind: 'tool', text: `干活：${name}` }
+  if (name !== undefined && name !== '') return { kind: 'tool', text: translate('activity.working', { name }) }
   if (runningChildren > 0) {
-    return { kind: 'monitor', text: `监工中：${runningChildren} 头牛马搬砖…` }
+    return { kind: 'monitor', text: translate('activity.supervising', { count: runningChildren }) }
   }
   const start = Math.max(0, nodes.length - LATEST_NODE_SCAN)
   for (let i = nodes.length - 1; i >= start; i--) {
@@ -208,17 +212,17 @@ export function bossFeed(
       const toolName = node.name ?? node.call?.name ?? ''
       // subagent 启动通知是派活中间态，不是真汇报；catalog 未就绪时也别刷 UUID
       if (toolName === 'subagent' && /^subagent:\s*started|^started subagent\b/i.test(preview)) {
-        return { kind: 'monitor', text: '派活中…' }
+        return { kind: 'monitor', text: translate('activity.assigning') }
       }
       if (preview !== '') return { kind: 'report', text: truncate(preview, 56) }
-      return { kind: 'report', text: `汇报：${toolName !== '' ? toolName : node.callId}` }
+      return { kind: 'report', text: translate('activity.report', { name: toolName !== '' ? toolName : node.callId }) }
     }
     if (isAssistant(node)) {
       const text = blocksText(node.blocks)
       if (text !== '') return { kind: 'stream', text: truncate(text, 64) }
     }
   }
-  return partial !== null ? { kind: 'stream', text: '奋笔疾书中…' } : undefined
+  return partial !== null ? { kind: 'stream', text: translate('activity.writing') } : undefined
 }
 
 function isToolResult(node: OfficeNode | undefined): node is Extract<OfficeNode, { kind: 'tool-result' }> {
@@ -266,7 +270,7 @@ function parseArgs(raw: unknown): Record<string, unknown> | undefined {
 export function presentText(text: string, max: number): string {
   const collapsed = text
     .replace(/```dsh-ui\s*([\s\S]*?)```/gi, (_m, json: string) => summarizeDshUi(json))
-    .replace(/```dsh-ui[\s\S]*$/gi, '📊 工作卡片…')
+    .replace(/```dsh-ui[\s\S]*$/gi, translate('work.cardEllipsis'))
     .replace(/\n{3,}/g, '\n\n')
     .trim()
   return truncate(collapsed, max)
@@ -282,7 +286,7 @@ function summarizeDshUi(json: string): string {
   } catch {
     // JSON 不完整（流式中）时静默回退
   }
-  return '📊 工作卡片'
+  return translate('work.card')
 }
 
 function collectTitles(node: unknown, out: string[]): void {
@@ -324,7 +328,7 @@ export function toEmployees(
     const status: EmployeeStatus = mapStatus(s)
     const detailFromExtra = extraDetails?.[s.id]
     const detail = running
-      ? (s.id === currentSessionId ? currentDetailText : (detailFromExtra ?? (node?.pending === true ? '等待拍板…' : '搬砖中…')))
+      ? (s.id === currentSessionId ? currentDetailText : (detailFromExtra ?? (node?.pending === true ? translate('activity.waiting') : translate('activity.workingHard'))))
       : undefined
     return {
       id: s.id,
@@ -337,7 +341,7 @@ export function toEmployees(
       parentId: node?.parentId,
       depth: node?.depth ?? 0,
       projectId: node?.projectId ?? '__unknown__',
-      projectName: node?.projectName ?? '不明',
+      projectName: node?.projectName ?? translate('common.unknown'),
       role: node?.role === 'worker' ? 'worker' : 'manager',
       name: node?.name,
     }
@@ -362,10 +366,10 @@ export function statsOf(state: OfficeSessionsState, currentSessionId: string | u
 }
 
 export function statusLabel(s: OfficeSessionSummary): string {
-  if (s.pendingInteraction !== undefined) return s.pendingInteraction === 'approval' ? '等待批准' : '等待回复'
-  if (s.running) return '搬砖中'
-  if (s.completed === true) return '已完成'
-  return '摸鱼中'
+  if (s.pendingInteraction !== undefined) return s.pendingInteraction === 'approval' ? translate('status.waitingApproval') : translate('status.waitingReply')
+  if (s.running) return translate('status.working')
+  if (s.completed === true) return translate('status.completed')
+  return translate('status.idle')
 }
 
 export function statusColor(s: OfficeSessionSummary): string {
@@ -382,12 +386,18 @@ export function employeeName(id: string): string {
   const custom = getCustomName(id)
   if (custom !== undefined) return custom
   const n = (hashString(id) >>> 6) % 20
-  return `${speciesOf(id)}小${CN_SEQ[n]}`
+  const seq = activeLocaleId().startsWith('zh') ? CN_SEQ[n] : String(n + 1)
+  return translate('name.employee', { species: speciesLabel(id), seq })
 }
 
 /** 员工物种中文名 */
 export function speciesOf(id: string): '牛' | '马' {
   return lookFor(id).species === 'ox' ? '牛' : '马'
+}
+
+/** 员工物种显示名（按当前语言） */
+export function speciesLabel(id: string): string {
+  return speciesOf(id) === '牛' ? translate('species.ox') : translate('species.horse')
 }
 
 export type { HierarchyNode, OfficeHierarchy }

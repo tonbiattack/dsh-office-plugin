@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { OfficeCanvas, type OfficeCanvasProps } from './OfficeCanvas.tsx'
+import { useOfficeLocale } from './i18n.ts'
 
 const KEYFRAMES = `
 @keyframes dsh-office-dock-in {
@@ -20,6 +21,7 @@ const LAYOUT_STYLE_ID = 'dsh-office-dock-layout'
  */
 export function OfficeDock(props: OfficeCanvasProps & { onClose: () => void }): React.ReactElement {
   const { onClose, ...canvasProps } = props
+  const { t } = useOfficeLocale()
   // 每次点开默认展开屏幕的 70%；拖动只在本次会话内生效
   const [width, setWidth] = useState(() => Math.round(window.innerWidth * 0.7))
   const [hovered, setHovered] = useState(false)
@@ -136,12 +138,12 @@ body[${DRAGGING_ATTR}] #root { transition: none; }`
           }}
         >
           <span style={{ fontSize: 15 }}>🏢</span>
-          <span style={{ fontWeight: 600, fontSize: 14, color: 'var(--dsw-alias-label-primary, #4A4034)', flex: 1 }}>实景办公室</span>
+          <span style={{ fontWeight: 600, fontSize: 14, color: 'var(--dsw-alias-label-primary, #4A4034)', flex: 1 }}>{t('office.title')}</span>
           <button
             type="button"
             onClick={onClose}
-            title="关闭"
-            aria-label="关闭实景办公室"
+            title={t('common.close')}
+            aria-label={t('office.close')}
             style={{
               border: 'none',
               background: 'transparent',

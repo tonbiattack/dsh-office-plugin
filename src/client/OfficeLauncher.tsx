@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { OfficeDock } from './OfficeDock.tsx'
+import { useOfficeLocale } from './i18n.ts'
 import type { SessionFace, SessionsFace } from './OfficeCanvas.tsx'
 import type { OfficeConversationSnapshot, OfficeSessionsState, SnapshotSelectorHook } from './runtimeTypes.ts'
 
@@ -31,6 +32,7 @@ function resolveFace(sessions: SessionsFace | undefined, sessionId: string | und
  */
 export function OfficeLauncher(props: OfficeLauncherProps): React.ReactElement {
   const { ctx } = props
+  const { t } = useOfficeLocale()
   const [open, setOpen] = useState(false)
   const sidebarWasOpen = useRef(false)
   const sessions = ctx.sessions
@@ -72,8 +74,8 @@ export function OfficeLauncher(props: OfficeLauncherProps): React.ReactElement {
         type="button"
         onClick={open ? closeDock : openDock}
         aria-pressed={open}
-        title="实景办公室"
-        aria-label="实景办公室"
+        title={t('office.title')}
+        aria-label={t('office.title')}
         style={{
           position: 'fixed',
           top: 64,

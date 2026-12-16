@@ -3,11 +3,12 @@ import { Application } from 'pixi.js'
 import { createOfficeScene, type OfficeScene, type SceneEvent } from './pixi/officeScene.ts'
 import {
   bossFeed, employeeName, officeStaff, queuedCount, runningChildrenCount, sessionActivity, sessionWork,
-  speciesOf, statusColor, statusLabel, statsOf, toEmployees, type BossFeedEntry, type WorkLine,
+  speciesLabel, speciesOf, statusColor, statusLabel, statsOf, toEmployees, type BossFeedEntry, type WorkLine,
 } from './officeStore.ts'
 import { namesVersion, ownerName, setCustomName, subscribeNames, OWNER_KEY } from './names.ts'
 import { buildHierarchy, catalogNameMap, roleLabel, type OfficeHierarchy } from './hierarchy.ts'
 import { approvalWaitEvent, dedupeEvents, eventKindLabel, extractSessionEvents, formatEventBody, type OfficeEvent } from './events.ts'
+import { useOfficeLocale } from './i18n.ts'
 import {
   checkOwnerOrder, getOfficeSettings, settingsVersion, subscribeSettings, setOfficeSettings, type OfficeSettings,
 } from './settings.ts'
@@ -78,6 +79,7 @@ function useSelectedSnapshot(
 }
 
 export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
+  const { t, revision } = useOfficeLocale()
   // 订阅自定义名版本：改名后让信息卡/监控窗/老板名牌重渲染
   useSyncExternalStore(subscribeNames, namesVersion)
   useSyncExternalStore(subscribeSettings, settingsVersion)
@@ -112,20 +114,20 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
   const sendOwnerOrder = useCallback((): void => {
     const gate = checkOwnerOrder(getOfficeSettings(), ownerDraft)
     if (!gate.ok) {
-      if (gate.reason === 'read-only') setOwnerError('只读模式下不能发送')
+      if (gate.reason === 'read-only') setOwnerError(t('owner.error.readOnly'))
       return
     }
     const text = gate.text
     const sessions = props.sessions
     const id = props.sessionId
     if (sessions === undefined) {
-      setOwnerError('会话服务不可用')
+      setOwnerError(t('owner.error.noSessions'))
       return
     }
     const scoped = sessions.scope(id)
     const face = scoped === undefined ? undefined : sessions.sessionOf(scoped)
     if (face === undefined) {
-      setOwnerError('找不到当前会话，发送失败')
+      setOwnerError(t('owner.error.noSession'))
       return
     }
     setOwnerError(undefined)
@@ -137,8 +139,8 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
       } else {
         setOwnerError(result.error.message ?? result.error.code)
       }
-    }).catch(() => setOwnerError('发送失败，请重试'))
-  }, [ownerDraft, props.sessions, props.sessionId])
+    }).catch(() => setOwnerError(t('owner.error.sendFailed')))
+  }, [ownerDraft, props.sessions, props.sessionId, t])
 
   // 场景在 effect 里轮询数据，快照经 ref 传入（订阅本身在渲染期完成）
   const sessions = props.useSessions(s => s)
@@ -157,7 +159,7 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
   const feed = bossFeed(activity, runningChildren)
   const selectedSummary = selected !== undefined ? sessions.byId[selected] : undefined
   const selectedSnapshot = useSelectedSnapshot(selected, props.sessions)
-  const hierarchy = useMemo(() => buildHierarchy(sessions), [sessions])
+  const hierarchy = useMemo(() => buildHierarchy(sessions), [sessions, revision])
   const selectedNode = selected !== undefined ? hierarchy.nodes[selected] : undefined
   // 自动拍板弹窗的目标：优先总监（当前会话），否则第一头有待办的在场员工；
   // 被关掉（dismissedId）或正在信息卡里展示（selected）时不重复弹
@@ -259,7 +261,7 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
             if (e.kind === 'approval-wait') {
               // 待审批：从当事人飞向老板间（真实审批权在老板/原生面板手里）
               if (fromNode !== undefined) {
-                out.push({ key: e.key, kind: e.kind, fromId: e.fromId, toId: 'the-owner', label: '等老板拍板' })
+                out.push({ key: e.key, kind: e.kind, fromId: e.fromId, toId: 'the-owner', label: t('scene.pendingPacket') })
               }
               continue
             }
@@ -312,36 +314,36 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
   return (
     <div ref={hostRef} style={{ width: '100%', height: '100%', minHeight: 320, position: 'relative' }}>
       <div style={{ position: 'absolute', top: 10, left: 12, display: 'flex', gap: 6, zIndex: 10, pointerEvents: 'none', flexWrap: 'wrap', alignItems: 'center' }}>
-        <Stat chip="🐑牛马总数" value={stats.total} color="#8A7A63" />
-        <Stat chip="🔥搬砖中" value={stats.working} color="#D9714E" />
-        <Stat chip="☕摸鱼中" value={stats.idle} color="#5B87C4" />
-        {queued > 0 && <Stat chip="🚶排队中" value={queued} color="#A08A5F" />}
+        <Stat chip={t('stats.total')} value={stats.total} color="#8A7A63" />
+        <Stat chip={t('stats.working')} value={stats.working} color="#D9714E" />
+        <Stat chip={t('stats.idle')} value={stats.idle} color="#5B87C4" />
+        {queued > 0 && <Stat chip={t('stats.queued')} value={queued} color="#A08A5F" />}
       </div>
       <div style={{ position: 'absolute', top: 44, left: 12, display: 'flex', gap: 6, zIndex: 10, flexWrap: 'wrap', alignItems: 'center', maxWidth: 'calc(100% - 240px)' }}>
         <input
           value={search}
           onChange={e => setSearch(e.target.value)}
-          placeholder="🔍 搜索名字/项目/职位…"
-          aria-label="搜索员工"
+          placeholder={t('search.placeholder')}
+          aria-label={t('search.aria')}
           style={{ width: 150, border: '1px solid #D8CBB2', borderRadius: 8, padding: '4px 8px', fontSize: 12, background: 'rgba(255,255,255,0.94)', color: '#4A4034', outline: 'none' }}
         />
         <select
           value={projectId ?? ''}
           onChange={e => setProjectId(e.target.value === '' ? undefined : e.target.value)}
-          aria-label="按项目筛选"
+          aria-label={t('filter.project.aria')}
           style={{ border: '1px solid #D8CBB2', borderRadius: 8, padding: '4px 6px', fontSize: 12, background: 'rgba(255,255,255,0.94)', color: '#4A4034', maxWidth: 140 }}
         >
-          <option value="">全部项目</option>
+          <option value="">{t('filter.project.all')}</option>
           {hierarchy.departments.map(d => (
             <option key={d.projectId} value={d.projectId}>{d.projectName}（{d.rootIds.length}）</option>
           ))}
         </select>
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 12, color: '#6E6252', background: 'rgba(255,255,255,0.94)', borderRadius: 8, padding: '3px 7px', cursor: 'pointer' }}>
-          <input type="checkbox" checked={runningOnly} onChange={e => setRunningOnly(e.target.checked)} /> 只看搬砖中
+          <input type="checkbox" checked={runningOnly} onChange={e => setRunningOnly(e.target.checked)} /> {t('filter.runningOnly')}
         </label>
-        <button onClick={() => { sceneRef.current?.resetView(); setProjectId(undefined); setRunningOnly(false); setSearch('') }} title="全景视图" style={TOOL_BTN}>🏢 全景</button>
-        <button onClick={() => setShowEvents(true)} title="指示与汇报记录" style={TOOL_BTN}>📨 记录{officeEvents.length > 0 ? ` ${officeEvents.length}` : ''}</button>
-        <button onClick={() => setShowSettings(s => !s)} title="显示设置" style={TOOL_BTN}>⚙️ 设置</button>
+        <button onClick={() => { sceneRef.current?.resetView(); setProjectId(undefined); setRunningOnly(false); setSearch('') }} title={t('view.overview.title')} style={TOOL_BTN}>{t('view.overview')}</button>
+        <button onClick={() => setShowEvents(true)} title={t('events.button.title')} style={TOOL_BTN}>{t('events.button')}{officeEvents.length > 0 ? ` ${officeEvents.length}` : ''}</button>
+        <button onClick={() => setShowSettings(s => !s)} title={t('settings.button.title')} style={TOOL_BTN}>{t('settings.button')}</button>
       </div>
       {feed !== undefined && (
         <div style={{ position: 'absolute', bottom: 12, left: '50%', transform: 'translateX(-50%)', zIndex: 10, background: 'rgba(255,255,255,0.92)', borderRadius: 999, padding: '4px 16px', fontSize: 13, color: '#6E6252', boxShadow: '0 2px 8px rgba(0,0,0,0.1)', fontWeight: 600, maxWidth: '72%', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -355,15 +357,15 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
             <span style={{ fontSize: 16 }}>👑</span>
             <span style={{ fontWeight: 700, flex: 1, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <EditableName storageKey={OWNER_KEY} size={14} />
-              <span style={{ color: '#8A7A63', fontWeight: 500, fontSize: 12 }}>发号施令</span>
+              <span style={{ color: '#8A7A63', fontWeight: 500, fontSize: 12 }}>{t('owner.compose.title')}</span>
             </span>
-            <button onClick={() => setOwnerCompose(false)} title="收起" aria-label="收起" style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', width: 22, height: 22, borderRadius: 6, fontSize: 13, lineHeight: 1 }}>✕</button>
+            <button onClick={() => setOwnerCompose(false)} title={t('owner.compose.collapse')} aria-label={t('owner.compose.collapse')} style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', width: 22, height: 22, borderRadius: 6, fontSize: 13, lineHeight: 1 }}>✕</button>
           </div>
           {ownerError !== undefined && (
-            <div style={{ color: '#C0492F', fontSize: 12, marginBottom: 6 }}>发送失败：{ownerError}</div>
+            <div style={{ color: '#C0492F', fontSize: 12, marginBottom: 6 }}>{t('owner.compose.errorPrefix')}{ownerError}</div>
           )}
           {settings.readOnly && (
-            <div style={{ color: '#9A8A72', fontSize: 12, marginBottom: 6 }}>只读模式中（不能发送）</div>
+            <div style={{ color: '#9A8A72', fontSize: 12, marginBottom: 6 }}>{t('owner.compose.readOnly')}</div>
           )}
           <div style={{ display: 'flex', gap: 6 }}>
             <input
@@ -374,10 +376,10 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
                 else if (e.key === 'Escape') setOwnerCompose(false)
               }}
               disabled={settings.readOnly}
-              placeholder="给总监下一道指令…"
+              placeholder={t('owner.compose.placeholder')}
               style={{ flex: 1, border: '1px solid #E0D6C2', borderRadius: 8, padding: '6px 10px', fontSize: 13, outline: 'none', color: '#4A4034', background: settings.readOnly ? '#F2EDE2' : '#FFFFFF', caretColor: '#4A4034' }}
             />
-            <button onClick={sendOwnerOrder} disabled={settings.readOnly} style={{ border: 'none', borderRadius: 8, padding: '6px 14px', background: settings.readOnly ? '#B9CDBF' : '#5B9E7D', color: '#fff', fontWeight: 700, cursor: settings.readOnly ? 'default' : 'pointer', fontSize: 13 }}>发送</button>
+            <button onClick={sendOwnerOrder} disabled={settings.readOnly} style={{ border: 'none', borderRadius: 8, padding: '6px 14px', background: settings.readOnly ? '#B9CDBF' : '#5B9E7D', color: '#fff', fontWeight: 700, cursor: settings.readOnly ? 'default' : 'pointer', fontSize: 13 }}>{t('owner.compose.send')}</button>
           </div>
         </div>
       )}
@@ -389,27 +391,27 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
               <EditableName storageKey={selectedSummary.id} size={15} />
               <div style={{ fontSize: 11, color: '#8A7A63', fontFamily: 'monospace' }}>{selectedSummary.id.slice(0, 16)}</div>
             </div>
-            <button onClick={() => setSelected(undefined)} title="关闭" aria-label="关闭" style={{ marginLeft: 'auto', border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', width: 24, height: 24, borderRadius: 6, fontSize: 13, lineHeight: 1 }}>✕</button>
+            <button onClick={() => setSelected(undefined)} title={t('common.close')} aria-label={t('common.close')} style={{ marginLeft: 'auto', border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', width: 24, height: 24, borderRadius: 6, fontSize: 13, lineHeight: 1 }}>✕</button>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '5px 12px', marginTop: 10, paddingTop: 10, borderTop: '1px solid #F0EAE0', color: '#6E6252' }}>
-            <span style={{ color: '#9A8A72' }}>物种</span><span>{speciesOf(selectedSummary.id)}</span>
-            <span style={{ color: '#9A8A72' }}>状态</span><span style={{ fontWeight: 600, color: statusColor(selectedSummary) }}>{statusLabel(selectedSummary)}</span>
-            <span style={{ color: '#9A8A72' }}>职位</span><span>{roleLabel(selectedNode)}</span>
-            <span style={{ color: '#9A8A72' }}>项目</span><span>{selectedNode?.projectName ?? '不明'}</span>
+            <span style={{ color: '#9A8A72' }}>{t('card.species')}</span><span>{speciesLabel(selectedSummary.id)}</span>
+            <span style={{ color: '#9A8A72' }}>{t('card.status')}</span><span style={{ fontWeight: 600, color: statusColor(selectedSummary) }}>{statusLabel(selectedSummary)}</span>
+            <span style={{ color: '#9A8A72' }}>{t('card.role')}</span><span>{roleLabel(selectedNode)}</span>
+            <span style={{ color: '#9A8A72' }}>{t('card.project')}</span><span>{selectedNode?.projectName ?? t('common.unknown')}</span>
             {selectedNode?.name !== undefined && (
               <>
-                <span style={{ color: '#9A8A72' }}>代号</span><span>{selectedNode.name}</span>
+                <span style={{ color: '#9A8A72' }}>{t('card.codename')}</span><span>{selectedNode.name}</span>
               </>
             )}
             {selectedNode?.parentUnknown === true && (
               <>
-                <span style={{ color: '#9A8A72' }}>上级</span><span style={{ color: '#B56A2A' }}>不明</span>
+                <span style={{ color: '#9A8A72' }}>{t('card.parent')}</span><span style={{ color: '#B56A2A' }}>{t('common.unknown')}</span>
               </>
             )}
             {selectedSnapshot !== undefined && (
               <>
-                <span style={{ color: '#9A8A72' }}>当前</span>
-                <span style={{ maxWidth: 190, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sessionActivity(selectedSnapshot) ?? '摸鱼中'}</span>
+                <span style={{ color: '#9A8A72' }}>{t('card.current')}</span>
+                <span style={{ maxWidth: 190, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sessionActivity(selectedSnapshot) ?? t('status.idle')}</span>
               </>
             )}
           </div>
@@ -428,10 +430,10 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span style={{ fontSize: 22 }}>{speciesOf(autoPendingId) === '牛' ? '🐮' : '🐴'}</span>
             <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ fontWeight: 700, fontSize: 14 }}>{employeeName(autoPendingId)}{autoPendingId === props.sessionId ? '（总监）' : ''}</div>
-              <div style={{ fontSize: 11, color: '#B56A2A' }}>有事找老板，等你拍板</div>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>{employeeName(autoPendingId)}{autoPendingId === props.sessionId ? t('pending.director') : ''}</div>
+              <div style={{ fontSize: 11, color: '#B56A2A' }}>{t('pending.askBoss')}</div>
             </div>
-            <button onClick={() => setDismissedId(autoPendingId)} title="稍后处理" aria-label="稍后处理" style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', width: 24, height: 24, borderRadius: 6, fontSize: 13, lineHeight: 1 }}>✕</button>
+            <button onClick={() => setDismissedId(autoPendingId)} title={t('pending.later')} aria-label={t('pending.later')} style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', width: 24, height: 24, borderRadius: 6, fontSize: 13, lineHeight: 1 }}>✕</button>
           </div>
           <PendingCard
             kind={sessions.byId[autoPendingId]?.pendingInteraction ?? 'approval'}
@@ -468,16 +470,16 @@ export function OfficeCanvas(props: OfficeCanvasProps): React.ReactElement {
       <div style={{ position: 'absolute', top: 12, right: 12, zIndex: 9, display: 'flex', gap: 6, flexDirection: 'column', alignItems: 'flex-end', pointerEvents: 'none' }}>
         {hierarchy.departments.length > 0 && !selectedSummary && (
           <div style={{ pointerEvents: 'auto', background: 'rgba(255,255,255,0.94)', borderRadius: 10, padding: '8px 10px', fontSize: 12, color: '#4A4034', boxShadow: '0 2px 8px rgba(0,0,0,0.08)', maxWidth: 220 }}>
-            <div style={{ fontWeight: 700, color: '#8A7A63', marginBottom: 4 }}>部署</div>
+            <div style={{ fontWeight: 700, color: '#8A7A63', marginBottom: 4 }}>{t('dept.title')}</div>
             {hierarchy.departments.map(d => (
               <button
                 key={d.projectId}
                 onClick={() => { setProjectId(d.projectId); sceneRef.current?.focusProject(d.projectId) }}
-                title="聚焦此项目"
+                title={t('dept.focus')}
                 style={{ display: 'flex', width: '100%', justifyContent: 'space-between', gap: 8, border: 'none', background: projectId === d.projectId ? '#F1E7D2' : 'transparent', borderRadius: 6, padding: '3px 6px', cursor: 'pointer', color: '#5A4F40', fontSize: 12 }}
               >
                 <span>{d.projectName}</span>
-                <span style={{ color: '#9A8A72' }}>{d.rootIds.length}根</span>
+                <span style={{ color: '#9A8A72' }}>{t('dept.roots', { count: d.rootIds.length })}</span>
               </button>
             ))}
           </div>
@@ -499,12 +501,13 @@ function SettingsPanel({
   onChange: (patch: Partial<OfficeSettings>) => void
   onClose: () => void
 }): React.ReactElement {
+  const { t } = useOfficeLocale()
   const rows: Array<{ key: keyof OfficeSettings; label: string; hint: string }> = [
-    { key: 'readOnly', label: '只读模式', hint: '禁用发送与批准（仅查看）' },
-    { key: 'maskBodies', label: '遮罩正文', hint: '在本地隐藏指示与汇报正文' },
-    { key: 'lowLoad', label: '低负载模式', hint: '限制到约15fps以减轻绘制' },
-    { key: 'reducedEffects', label: '减弱演出', hint: '省略卡片、粒子和闲逛' },
-    { key: 'pauseWhenHidden', label: '隐藏时暂停', hint: '标签页不可见时停止绘制更新' },
+    { key: 'readOnly', label: t('settings.readOnly.label'), hint: t('settings.readOnly.hint') },
+    { key: 'maskBodies', label: t('settings.maskBodies.label'), hint: t('settings.maskBodies.hint') },
+    { key: 'lowLoad', label: t('settings.lowLoad.label'), hint: t('settings.lowLoad.hint') },
+    { key: 'reducedEffects', label: t('settings.reducedEffects.label'), hint: t('settings.reducedEffects.hint') },
+    { key: 'pauseWhenHidden', label: t('settings.pauseWhenHidden.label'), hint: t('settings.pauseWhenHidden.hint') },
   ]
   return (
     <div
@@ -513,8 +516,8 @@ function SettingsPanel({
     >
       <div onClick={e => e.stopPropagation()} style={{ background: '#FBF8F1', borderRadius: 14, padding: '14px 16px', width: 'min(380px, 92%)', boxShadow: '0 18px 48px rgba(0,0,0,0.28)', fontSize: 13, color: '#4A4034' }}>
         <div style={{ display: 'flex', alignItems: 'center', marginBottom: 10 }}>
-          <div style={{ fontWeight: 700, fontSize: 15, flex: 1 }}>⚙️ 显示设置</div>
-          <button onClick={onClose} aria-label="关闭" title="关闭" style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', fontSize: 15 }}>✕</button>
+          <div style={{ fontWeight: 700, fontSize: 15, flex: 1 }}>{t('settings.title')}</div>
+          <button onClick={onClose} aria-label={t('common.close')} title={t('common.close')} style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', fontSize: 15 }}>✕</button>
         </div>
         {rows.map(r => (
           <label key={r.key} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, padding: '6px 0', cursor: 'pointer', borderBottom: '1px dashed #EDE5D4' }}>
@@ -525,7 +528,7 @@ function SettingsPanel({
             </span>
           </label>
         ))}
-        <div style={{ fontSize: 11, color: '#9A8A72', marginTop: 8 }}>设置只保存在当前浏览器（localStorage）。</div>
+        <div style={{ fontSize: 11, color: '#9A8A72', marginTop: 8 }}>{t('settings.footer')}</div>
       </div>
     </div>
   )
@@ -540,6 +543,7 @@ function EventsPanel({
   onClose: () => void
   onSelect: (id: string) => void
 }): React.ReactElement {
+  const { t } = useOfficeLocale()
   const [filter, setFilter] = useState<'all' | 'instruction' | 'report'>('all')
   const [expanded, setExpanded] = useState<string | undefined>(initialKey)
   const shown = useMemo(() => {
@@ -563,34 +567,34 @@ function EventsPanel({
         style={{ background: '#FBF8F1', borderRadius: 14, width: 'min(620px, 96%)', maxHeight: '82%', display: 'flex', flexDirection: 'column', boxShadow: '0 18px 48px rgba(0,0,0,0.28)', overflow: 'hidden' }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '12px 16px', borderBottom: '1px solid #ECE3D2', background: '#F5EEE0' }}>
-          <div style={{ fontWeight: 700, fontSize: 15, color: '#4A4034', flex: 1 }}>📨 指示与汇报记录（{events.length}条）</div>
+          <div style={{ fontWeight: 700, fontSize: 15, color: '#4A4034', flex: 1 }}>{t('events.title', { count: events.length })}</div>
           {(['all', 'instruction', 'report'] as const).map(f => (
             <button key={f} onClick={() => setFilter(f)} style={{ ...TOOL_BTN, background: filter === f ? '#E7D9BF' : 'transparent' }}>
-              {f === 'all' ? '全部' : f === 'instruction' ? '指示' : '汇报'}
+              {f === 'all' ? t('events.filter.all') : f === 'instruction' ? t('events.filter.instruction') : t('events.filter.report')}
             </button>
           ))}
-          <button onClick={onClose} aria-label="关闭" title="关闭" style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', fontSize: 15 }}>✕</button>
+          <button onClick={onClose} aria-label={t('common.close')} title={t('common.close')} style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', fontSize: 15 }}>✕</button>
         </div>
         <div style={{ overflowY: 'auto', padding: '8px 16px' }}>
           {shown.length === 0
-            ? <div style={{ color: '#A99B82', padding: '22px 0', textAlign: 'center' }}>还没有记录（仅查看，不会发起新的 LLM 调用）</div>
+            ? <div style={{ color: '#A99B82', padding: '22px 0', textAlign: 'center' }}>{t('events.empty')}</div>
             : shown.map(e => {
                 const isOpen = selectedEvent?.key === e.key
-                const time = e.timeUnknown || e.time <= 0 ? '时间未知' : new Date(e.time).toLocaleTimeString()
+                const time = e.timeUnknown || e.time <= 0 ? t('events.timeUnknown') : new Date(e.time).toLocaleTimeString()
                 return (
                   <div key={e.key} style={{ borderBottom: '1px dashed #EDE5D4', padding: '8px 0' }}>
                     <button onClick={() => setExpanded(isOpen ? undefined : e.key)} style={{ display: 'flex', width: '100%', gap: 8, alignItems: 'baseline', border: 'none', background: 'transparent', cursor: 'pointer', textAlign: 'left', padding: 0, color: '#4A4034', fontSize: 12.5 }}>
                       <span style={{ fontWeight: 700, color: e.kind === 'report' ? '#5B9E7D' : e.kind === 'error' ? '#C0492F' : '#4A7AA8', flex: 'none' }}>{eventKindLabel(e)}</span>
                       <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {employeeName(e.fromId)}{e.targetName !== undefined ? ` → ${e.targetName}` : e.toId !== undefined ? ` → ${employeeName(e.toId)}` : ''}{e.targetUnknown ? '（对象不明）' : ''}
+                        {employeeName(e.fromId)}{e.targetName !== undefined ? ` → ${e.targetName}` : e.toId !== undefined ? ` → ${employeeName(e.toId)}` : ''}{e.targetUnknown ? t('events.targetUnknown') : ''}
                       </span>
                       <span style={{ color: '#9A8A72', fontSize: 11, flex: 'none' }}>{time}</span>
                     </button>
                     {isOpen && (
                       <div style={{ marginTop: 6, background: '#F5EEE0', borderRadius: 8, padding: '8px 10px', fontSize: 12, color: '#5A4F40' }}>
                         <div style={{ display: 'flex', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
-                          <button onClick={() => { onSelect(e.fromId); onClose() }} style={{ ...TOOL_BTN, padding: '2px 8px' }}>查看发送方</button>
-                          {e.toId !== undefined && <button onClick={() => { onSelect(e.toId as string); onClose() }} style={{ ...TOOL_BTN, padding: '2px 8px' }}>查看接收方</button>}
+                          <button onClick={() => { onSelect(e.fromId); onClose() }} style={{ ...TOOL_BTN, padding: '2px 8px' }}>{t('events.viewSender')}</button>
+                          {e.toId !== undefined && <button onClick={() => { onSelect(e.toId as string); onClose() }} style={{ ...TOOL_BTN, padding: '2px 8px' }}>{t('events.viewReceiver')}</button>}
                         </div>
                         <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 200, overflowY: 'auto' }}>
                           {formatEventBody(e, { maskBodies, max: 2000 })}
@@ -602,7 +606,7 @@ function EventsPanel({
               })}
         </div>
         <div style={{ padding: '8px 16px', borderTop: '1px solid #ECE3D2', fontSize: 11, color: '#9A8A72' }}>
-          来源：send_message / subagent / agent-message / subagent-settled / pendingInteraction。取不到正文时显示「不明」。
+          {t('events.footer')}
         </div>
       </div>
     </div>
@@ -624,6 +628,7 @@ function PendingCard({
   onGoThere: () => void
   readOnly?: boolean
 }): React.ReactElement {
+  const { t } = useOfficeLocale()
   const [answered, setAnswered] = useState<{ key: string; outcome: ApprovalOutcome } | null>(null)
   const [failure, setFailure] = useState<{ key: string; message: string } | null>(null)
 
@@ -631,12 +636,12 @@ function PendingCard({
     return (
       <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid #F0EAE0' }}>
         <div style={{ color: '#B56A2A', fontWeight: 700, fontSize: 12.5 }}>
-          {kind === 'plan-review' ? '📋 有计划等你评审' : '🙋 有问题等你回答'}
+          {kind === 'plan-review' ? t('pending.planReview') : t('pending.question')}
         </div>
         <button
           onClick={onGoThere}
           style={{ marginTop: 8, width: '100%', border: 'none', borderRadius: 8, padding: '7px 0', background: '#5B87C4', color: '#fff', fontWeight: 700, cursor: 'pointer', fontSize: 13 }}
-        >去处理</button>
+        >{t('pending.goHandle')}</button>
       </div>
     )
   }
@@ -653,7 +658,7 @@ function PendingCard({
   const answer = (outcome: ApprovalOutcome): void => {
     if (approval === undefined || busy || readOnly) return
     if (payload?.approvalId === undefined) {
-      setFailure({ key: approval.key, message: '审批内容不完整（缺 approvalId），请到原生面板处理' })
+      setFailure({ key: approval.key, message: t('pending.missingApprovalId') })
       return
     }
     setAnswered({ key: approval.key, outcome })
@@ -662,26 +667,26 @@ function PendingCard({
     Promise.resolve(approval.respond({ ok: true, value })).then(receipt => {
       const r = receipt as { accepted?: boolean } | undefined
       if (r?.accepted === false) {
-        setFailure({ key: approval.key, message: '未被采纳，可能已被别处处理' })
+        setFailure({ key: approval.key, message: t('pending.notAccepted') })
         setAnswered(null)
       }
       // accepted:true：等 resolved 帧移除 pending 后 busy 随派生自动复位
     }).catch(err => {
-      setFailure({ key: approval.key, message: err instanceof Error ? err.message : '回应失败' })
+      setFailure({ key: approval.key, message: err instanceof Error ? err.message : t('pending.respondFailed') })
       setAnswered(null)
     })
   }
 
   return (
     <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid #F0EAE0' }}>
-      <div style={{ color: '#B56A2A', fontWeight: 700, fontSize: 12.5 }}>🙋 等你拍板</div>
+      <div style={{ color: '#B56A2A', fontWeight: 700, fontSize: 12.5 }}>{t('pending.approval')}</div>
       {approval === undefined
-        ? <div style={{ marginTop: 6, fontSize: 12, color: '#A99B82' }}>正在调取审批内容…</div>
+        ? <div style={{ marginTop: 6, fontSize: 12, color: '#A99B82' }}>{t('pending.loading')}</div>
         : (
           <>
             {toolName !== undefined && toolName !== '' && (
               <div style={{ marginTop: 5, fontSize: 12.5, color: '#4A4034' }}>
-                工具：<code style={{ background: '#EFE7D6', borderRadius: 3, padding: '0 4px', color: '#8A5A2B' }}>{toolName}</code>
+                {t('pending.tool')}<code style={{ background: '#EFE7D6', borderRadius: 3, padding: '0 4px', color: '#8A5A2B' }}>{toolName}</code>
               </div>
             )}
             {reason !== undefined && reason !== '' && (
@@ -689,19 +694,19 @@ function PendingCard({
             )}
             {error !== null && <div style={{ marginTop: 6, fontSize: 12, color: '#C0492F' }}>{error}</div>}
             {readOnly && (
-              <div style={{ marginTop: 6, fontSize: 12, color: '#9A8A72' }}>只读模式下不能批准或拒绝（仅查看）</div>
+              <div style={{ marginTop: 6, fontSize: 12, color: '#9A8A72' }}>{t('pending.readOnly')}</div>
             )}
             <div style={{ display: 'flex', gap: 8, marginTop: 9 }}>
               <button
                 onClick={() => answer('allowed-once')}
                 disabled={busy || readOnly}
                 style={{ flex: 1, border: 'none', borderRadius: 8, padding: '7px 0', background: !busy && !readOnly ? '#5B9E7D' : '#B9CDBF', color: '#fff', fontWeight: 700, cursor: !busy && !readOnly ? 'pointer' : 'default', fontSize: 13 }}
-              >{busy && answered !== null && answered.outcome === 'allowed-once' ? '已批准…' : '批准'}</button>
+              >{busy && answered !== null && answered.outcome === 'allowed-once' ? t('pending.approved') : t('pending.approve')}</button>
               <button
                 onClick={() => answer('rejected')}
                 disabled={busy || readOnly}
                 style={{ flex: 1, border: 'none', borderRadius: 8, padding: '7px 0', background: !busy && !readOnly ? '#C06A4E' : '#D5B3A8', color: '#fff', fontWeight: 700, cursor: !busy && !readOnly ? 'pointer' : 'default', fontSize: 13 }}
-              >{busy && answered !== null && answered.outcome === 'rejected' ? '已拒绝…' : '拒绝'}</button>
+              >{busy && answered !== null && answered.outcome === 'rejected' ? t('pending.rejected') : t('pending.reject')}</button>
             </div>
           </>
         )}
@@ -713,11 +718,11 @@ function pendingListFind(snapshot: OfficeConversationSnapshot | undefined): Pend
   return snapshot?.pending?.find(p => p.kind === 'approval')
 }
 
-const WORK_META: Record<WorkLine['kind'], { icon: string; label: string; color: string }> = {
-  thinking: { icon: '💭', label: '思考', color: '#8A7A9E' },
-  saying: { icon: '💬', label: '输出', color: '#4A7AA8' },
-  tool: { icon: '🔧', label: '工具', color: '#D9714E' },
-  report: { icon: '📥', label: '汇报', color: '#5B9E7D' },
+const WORK_META: Record<WorkLine['kind'], { icon: string; labelKey: string; color: string }> = {
+  thinking: { icon: '💭', labelKey: 'work.thinking', color: '#8A7A9E' },
+  saying: { icon: '💬', labelKey: 'work.saying', color: '#4A7AA8' },
+  tool: { icon: '🔧', labelKey: 'work.tool', color: '#D9714E' },
+  report: { icon: '📥', labelKey: 'work.report', color: '#5B9E7D' },
 }
 
 function WorkMonitor({
@@ -728,6 +733,7 @@ function WorkMonitor({
   snapshot: OfficeConversationSnapshot | undefined
   onClose: () => void
 }): React.ReactElement {
+  const { t } = useOfficeLocale()
   const lines = useMemo(() => (snapshot !== undefined ? sessionWork(snapshot) : []), [snapshot])
   return (
     <div
@@ -742,27 +748,27 @@ function WorkMonitor({
           <span style={{ fontSize: 22 }}>{speciesOf(id) === '牛' ? '🐮' : '🐴'}</span>
           <div style={{ minWidth: 0, flex: 1 }}>
             <div style={{ fontWeight: 700, fontSize: 15, color: '#4A4034' }}>
-              {employeeName(id)} 的工位监控
-              {snapshot?.running === true && <span style={{ marginLeft: 8, fontSize: 11, color: '#D9714E', fontWeight: 700 }}>● 实时</span>}
+              {t('monitor.title', { name: employeeName(id) })}
+              {snapshot?.running === true && <span style={{ marginLeft: 8, fontSize: 11, color: '#D9714E', fontWeight: 700 }}>{t('monitor.live')}</span>}
             </div>
-            <div style={{ fontSize: 11, color: '#9A8A72', fontFamily: 'monospace' }}>{id.slice(0, 24)}{parentId === undefined ? ' · 总监' : ''}</div>
+            <div style={{ fontSize: 11, color: '#9A8A72', fontFamily: 'monospace' }}>{id.slice(0, 24)}{parentId === undefined ? t('monitor.director') : ''}</div>
           </div>
-          <button onClick={onClose} title="关闭" aria-label="关闭" style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', width: 28, height: 28, borderRadius: 6, fontSize: 15, lineHeight: 1 }}>✕</button>
+          <button onClick={onClose} title={t('common.close')} aria-label={t('common.close')} style={{ border: 'none', background: 'transparent', color: '#8A7A63', cursor: 'pointer', width: 28, height: 28, borderRadius: 6, fontSize: 15, lineHeight: 1 }}>✕</button>
         </div>
         <div style={{ padding: '10px 16px', overflowY: 'auto', fontFamily: 'ui-monospace, "Cascadia Code", Consolas, monospace', fontSize: 12.5, lineHeight: 1.6 }}>
           {lines.length === 0
             ? <div style={{ color: '#A99B82', padding: '18px 0', textAlign: 'center' }}>
               {snapshot?.openState === 'error'
-                ? '工作画面拉取失败，关闭后重点屏幕可重试'
+                ? t('monitor.error')
                 : snapshot?.running || snapshot?.openState === 'loading' || snapshot?.openState === 'cold'
-                  ? '正在同步该工位的工作画面…'
-                  : '暂无工作记录…'}
+                  ? t('monitor.loading')
+                  : t('monitor.empty')}
             </div>
             : lines.map((line, i) => {
                 const meta = WORK_META[line.kind]
                 return (
                   <div key={i} style={{ display: 'flex', gap: 9, padding: '5px 0', borderBottom: i < lines.length - 1 ? '1px dashed #EDE5D4' : 'none' }}>
-                    <span style={{ flex: 'none', width: 52, color: meta.color, fontWeight: 700 }}><span style={{ marginRight: 4 }}>{meta.icon}</span>{meta.label}</span>
+                    <span style={{ flex: 'none', width: 52, color: meta.color, fontWeight: 700 }}><span style={{ marginRight: 4 }}>{meta.icon}</span>{t(meta.labelKey)}</span>
                     <span style={{ color: '#5A4F40', wordBreak: 'break-word', whiteSpace: 'pre-wrap' }}>
                       {line.kind === 'saying' || line.kind === 'thinking' ? renderInline(line.text) : line.text}
                     </span>
@@ -818,6 +824,7 @@ function EditableName({
   storageKey: string
   size: number
 }): React.ReactElement {
+  const { t } = useOfficeLocale()
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -847,7 +854,7 @@ function EditableName({
           if (e.key === 'Enter') commit()
           else if (e.key === 'Escape') cancel()
         }}
-        placeholder={storageKey === OWNER_KEY ? '老板' : '牛马'}
+        placeholder={storageKey === OWNER_KEY ? t('name.ownerPlaceholder') : t('name.workerPlaceholder')}
         maxLength={12}
         style={{
           fontWeight: 700, fontSize: size, color: '#4A4034',
@@ -863,8 +870,8 @@ function EditableName({
       <button
         type="button"
         onClick={() => setEditing(true)}
-        title="改名字"
-        aria-label="改名字"
+        title={t('name.edit')}
+        aria-label={t('name.edit')}
         style={{
           border: 'none', background: 'transparent', padding: 0, cursor: 'pointer',
           color: '#9A8A72', display: 'inline-flex', alignItems: 'center', lineHeight: 1,

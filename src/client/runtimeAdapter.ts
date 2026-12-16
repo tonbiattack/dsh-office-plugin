@@ -22,6 +22,7 @@ import type {
   UiSessionFace, UiWorkspaceFace, WorkspacesFace,
 } from './runtimeTypes.ts'
 import type { SessionFace, SessionsFace } from './OfficeCanvas.tsx'
+import { translate } from './i18n.ts'
 
 const EMPTY_NODES: readonly OfficeNode[] = []
 const EMPTY_CALLS: readonly RunningToolCall[] = []
@@ -464,7 +465,7 @@ export function adaptRuntime(raw: RuntimeSources): SessionsFace {
             }
             if (face === undefined) {
               try { reference?.release() } catch { /* ignore */ }
-              return Promise.resolve({ ok: false, error: { code: 'session-not-ready', message: '会话尚未就绪' } })
+              return Promise.resolve({ ok: false, error: { code: 'session-not-ready', message: translate('owner.error.notReady') } })
             }
             const release = (): void => { try { reference?.release() } catch { /* ignore */ } }
             return face.prompt(content, mode).then(
@@ -473,7 +474,7 @@ export function adaptRuntime(raw: RuntimeSources): SessionsFace {
             )
           }
           if (face === undefined) {
-            return Promise.resolve({ ok: false, error: { code: 'session-not-ready', message: '会话尚未就绪' } })
+            return Promise.resolve({ ok: false, error: { code: 'session-not-ready', message: translate('owner.error.notReady') } })
           }
           return face.prompt(content, mode)
         },

@@ -7,6 +7,8 @@ English | [简体中文](./README.zh.md)
 
 DSH Ox-Horse Office is a Web UI plugin for [DeepSeek Harness (dsh)](https://github.com/deepseek-harness) that renders the live activity of your multi-agent sessions as a pixel-art office. Every agent session becomes an ox/horse worker with its own badge -- running agents type at their desks, idle ones wander and nap, and you are the boss, sitting in the corner office wearing a crown.
 
+The UI follows the DSH language setting: Simplified Chinese, English, and Japanese are built in (registered through `@deepseek-ai/dsh-client-locale`).
+
 > 🌟 **If this project made you smile or helped you out, please give it a Star -- it really helps, thank you!**
 
 ![Office entrance](assets/entry.png)
@@ -148,6 +150,10 @@ Restart `dsh web`. If the office entry still shows up afterwards, also remove th
 4. Click a worker for its info card, click a lit screen for the work monitor, click a flying packet or open 📨 记录 to inspect real instructions/reports;
 5. Click the boss to issue an order, or handle approvals right from the pop-up card (disabled in read-only mode);
 6. Double-click the canvas any time to return to the full view.
+
+## Localization
+
+The plugin registers `zh`, `en`, and `ja` dictionaries under the `dsh-office` namespace via `ctx.locale.register` and follows the active DSH language at runtime. All UI labels, status text, event kinds, room/department labels, and speech bubbles are translated; switching the language in DSH updates the office without a reload. When the locale service is unavailable, the plugin falls back to Simplified Chinese.
 
 ## Development
 

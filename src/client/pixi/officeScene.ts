@@ -12,6 +12,7 @@ import { computeSeatPlan, type SeatPlan } from './seatPlan.ts'
 import { WalkGrid, findPath } from './pathfinding.ts'
 import { hashString, mulberry32, ownerLook } from './palette.ts'
 import { ownerName, subscribeNames } from '../names.ts'
+import { subscribeOfficeLocale, translate } from '../i18n.ts'
 
 /** 画面に流す指示/報告パケット（events.ts の OfficeEvent から OfficeCanvas が変換） */
 export interface SceneEvent {
@@ -108,8 +109,14 @@ const PENDING_NAG_INTERVAL = 7
 
 const FONT = 'system-ui, "Microsoft YaHei", sans-serif'
 
-/** 老板摸鱼语录（进入摸鱼时随机一句） */
-const OWNER_SLACK_LINES = ['☕ 摸鱼中，勿扰', '让牛马先跑一会儿', '这咖啡不错', '眯一会儿…', '当老板嘛，重在参与']
+/** 老板摸鱼语录的字典键（进入摸鱼时随机一句，按当前语言翻译） */
+const OWNER_SLACK_KEYS = [
+  'scene.ownerSlack.0',
+  'scene.ownerSlack.1',
+  'scene.ownerSlack.2',
+  'scene.ownerSlack.3',
+  'scene.ownerSlack.4',
+]
 
 export function createOfficeScene(
   app: Application,
@@ -124,7 +131,7 @@ export function createOfficeScene(
 
   const particles = new Particles(world, app.renderer)
 
-  buildRoom(world, bank)
+  const roomLabels = buildRoom(world, bank)
 
   // 部署エリア（部署ごとの床色 + ラベル）と親子リンク
   const deptLayer = new Container()
@@ -494,7 +501,7 @@ export function createOfficeScene(
         .stroke({ width: 1.5, color: '#CDBE9E', alpha: 0.8 })
       deptLayer.addChild(g)
       const t = new Text({
-        text: `${d.projectName}  ${d.managerIds.length + d.workerIds.length}头`,
+        text: translate('dept.label', { name: d.projectName, count: d.managerIds.length + d.workerIds.length }),
         style: { fill: '#8A7A5E', fontSize: 12, fontFamily: FONT, fontWeight: '700' },
       })
       t.anchor.set(0, 0)
@@ -522,7 +529,7 @@ export function createOfficeScene(
   const bossAnnounce = (): void => {
     for (const r of records.values()) {
       if (!r.root) continue
-      r.employee.say('老板发话了，都给我干起来！', 3.5)
+      r.employee.say(translate('scene.bossAnnounce'), 3.5)
       break
     }
     for (const r of records.values()) {
@@ -588,7 +595,7 @@ export function createOfficeScene(
       }
       // 总监接到真老板（用户）的新指令：喊话并把所有在外的员工叫回工位
       if (info.root && info.status === 'working' && prevStatus !== 'working') {
-        owner.say('刚提了个需求，加急～', 3)
+        owner.say(translate('scene.ownerUrgent'), 3)
         bossAnnounce()
       }
       rec.detail = info.detail
@@ -797,7 +804,7 @@ export function createOfficeScene(
         if (sceneRand() < 0.5) {
           ownerState = 'slack'
           ownerUntil = elapsed + 6 + sceneRand() * 9
-          owner.say(OWNER_SLACK_LINES[Math.floor(sceneRand() * OWNER_SLACK_LINES.length)], 3)
+          owner.say(translate(OWNER_SLACK_KEYS[Math.floor(sceneRand() * OWNER_SLACK_KEYS.length)]), 3)
         } else {
           const pick = pickStroll()
           ownerState = 'stroll'
@@ -888,7 +895,7 @@ export function createOfficeScene(
         // 有待拍板：周期冒泡举手提醒（区别于纯装饰——信息卡内有真按钮可处理）
         if (rec.pending && elapsed > rec.pendingAt) {
           rec.pendingAt = elapsed + PENDING_NAG_INTERVAL
-          emp.say('🙋等拍板…', 2.4)
+          emp.say(translate('scene.pendingNag'), 2.4)
         }
 
         // 工位屏幕表现：工作中循环播放代码滚动帧
@@ -922,6 +929,15 @@ export function createOfficeScene(
   const unsubscribeNames = subscribeNames(() => {
     ownerPlate.text = ownerName()
   })
+  // 语言切换：刷新房间标签、部门标签与老板名牌
+  const unsubscribeLocale = subscribeOfficeLocale(() => {
+    for (const { key, text } of roomLabels) text.text = translate(key)
+    ownerPlate.text = ownerName()
+    if (lastPlan !== undefined) {
+      drawDepartments(lastPlan)
+      drawLinks(lastPlan)
+    }
+  })
 
   const focusOnRect = (rect: ZoneRect): void => {
     const pad = 60
@@ -940,7 +956,7 @@ export function createOfficeScene(
   return {
     /** 老板刚发完指令：立刻触发总监喊话（不等会话状态沿） */
     bossOrders() {
-      owner.say('这个需求很简单，马上安排', 2.5)
+      owner.say(translate('scene.bossOrders'), 2.5)
       bossAnnounce()
     },
     setQuality(q: SceneQuality) {
@@ -971,6 +987,7 @@ export function createOfficeScene(
     },
     destroy() {
       unsubscribeNames()
+      unsubscribeLocale()
       document.removeEventListener('visibilitychange', onVisibility)
       app.ticker.remove(tick)
       app.canvas.removeEventListener('pointerdown', onPointerDown)
@@ -990,7 +1007,7 @@ export function createOfficeScene(
 }
 
 /** 房间静态装修：地板、三个砌墙的独立房间、开放办公区、门窗与家具 */
-function buildRoom(world: Container, bank: TextureBank): void {
+function buildRoom(world: Container, bank: TextureBank): Array<{ key: string; text: Text }> {
   const room = new Container()
   room.zIndex = -100
   room.sortableChildren = true
@@ -1024,18 +1041,20 @@ function buildRoom(world: Container, bank: TextureBank): void {
   zoneFloor.ellipse((ZONE_LOUNGE.x0 + ZONE_LOUNGE.x1) / 2, 690, 112, 122).fill('#D9C4A4', 0.5)
   room.addChild(zoneFloor)
 
-  const label = (text: string, x: number, y: number, color: string) => {
-    const t = new Text({ text, style: { fill: color, fontSize: 21, fontFamily: FONT, fontWeight: '600' } })
+  const labels: Array<{ key: string; text: Text }> = []
+  const label = (key: string, x: number, y: number, color: string) => {
+    const t = new Text({ text: translate(key), style: { fill: color, fontSize: 21, fontFamily: FONT, fontWeight: '600' } })
     t.anchor.set(0.5)
     t.position.set(x, y)
     t.alpha = 0.4
     room.addChild(t)
+    labels.push({ key, text: t })
   }
-  label('茶 水 间', 168, 302, '#A08A5F')
-  label('会 议 室', 1414, 244, '#7C8794')
-  label('休息活动室', 166, 476, '#A08A5F')
-  label('办 公 区', 790, 272, '#A08A5F')
-  label('老板办公室', 1410, 482, '#A08A5F')
+  label('room.pantry', 168, 302, '#A08A5F')
+  label('room.meeting', 1414, 244, '#7C8794')
+  label('room.lounge', 166, 476, '#A08A5F')
+  label('room.office', 790, 272, '#A08A5F')
+  label('room.bossOffice', 1410, 482, '#A08A5F')
 
   const add = (tex: Texture, x: number, y: number, anchorBottom = true, z = 10) => {
     const s = new Sprite(tex)
@@ -1099,4 +1118,5 @@ function buildRoom(world: Container, bank: TextureBank): void {
   for (const p of FACILITIES.plants) add(bank.plant(true), p.x, p.y)
 
   world.addChild(room)
+  return labels
 }
